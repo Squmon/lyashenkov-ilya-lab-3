@@ -1,10 +1,13 @@
 import math
 import unittest
 
+import numpy as np
+
 from main import (
     TSP_solver_basic,
     TSP_solver_basket,
     TSP_solver_reheating,
+    TSP_solver_reheating_random_g,
     _ReheatTemperatureSchedule,
     _automatic_reheat_growth_factor,
 )
@@ -119,6 +122,160 @@ class ReheatTemperatureScheduleTests(unittest.TestCase):
         self.assertEqual(parameters["g_mode"], "automatic")
         self.assertAlmostEqual(parameters["g"], 1.1 / 0.95)
         self.assertLessEqual(parameters["cycle_temperature_factor"], 1.0)
+
+    def test_random_growth_is_independent_reproducible_and_persistent(self):
+        def create_schedule():
+            solver = TSP_solver_reheating_random_g.__new__(
+                TSP_solver_reheating_random_g
+            )
+            parameters = dict(
+                TSP_solver_reheating_random_g.default_solver_parameters
+            )
+            parameters.update(
+                {
+                    "epsilon": 100.0,
+                    "Q_stuck": 1,
+                    "Q_grow": 2,
+                    "max_reheats": 2,
+                }
+            )
+            schedule = solver._create_temperature_schedule(
+                {
+                    "r": 0.5,
+                    "seed": 19,
+                    "K": 4,
+                    "T0": 10.0,
+                    "T_min": 1.0,
+                },
+                parameters,
+            )
+            return schedule, parameters
+
+        schedule, parameters = create_schedule()
+        repeat_schedule, _ = create_schedule()
+        active = np.ones(4, dtype=bool)
+        temperatures = np.full(4, 10.0)
+        temperatures, _ = schedule.advance(temperatures, 1000.0, active)
+        temperatures, trigger = schedule.advance(temperatures, 1000.0, active)
+        repeat_temperatures = np.full(4, 10.0)
+        repeat_temperatures, _ = repeat_schedule.advance(
+            repeat_temperatures,
+            1000.0,
+            active,
+        )
+        repeat_temperatures, repeat_trigger = repeat_schedule.advance(
+            repeat_temperatures,
+            1000.0,
+            active,
+        )
+
+        growth_factors = trigger["event_growth_factors"]
+        self.assertTrue(trigger["reheat_triggered"])
+        self.assertTrue(np.all(growth_factors >= parameters["g_min"]))
+        self.assertTrue(np.all(growth_factors <= parameters["g_max"]))
+        self.assertTrue(np.all(growth_factors <= 2.0 * parameters["g_min"]))
+        self.assertGreater(np.ptp(growth_factors), 0.0)
+        self.assertEqual(parameters["g_range_multiplier"], 2.0)
+        self.assertAlmostEqual(
+            parameters["g_max"],
+            parameters["g_range_multiplier"] * parameters["g_min"],
+        )
+        self.assertTrue(
+            np.array_equal(
+                growth_factors,
+                repeat_trigger["event_growth_factors"],
+            )
+        )
+        self.assertTrue(np.allclose(temperatures, 5.0 * growth_factors))
+
+        first_heat_temperature, first_heat = schedule.advance(
+            temperatures,
+            1000.0,
+            active,
+        )
+        final_heat_temperature, final_heat = schedule.advance(
+            first_heat_temperature,
+            1000.0,
+            active,
+        )
+        self.assertTrue(first_heat["is_reheating"])
+        self.assertEqual(first_heat["grow_steps_remaining"], 1)
+        self.assertTrue(final_heat["is_reheating"])
+        self.assertEqual(final_heat["grow_steps_remaining"], 0)
+        self.assertTrue(
+            np.allclose(final_heat_temperature, first_heat_temperature * 0.5)
+        )
+
+    def test_active_chain_set_change_resets_stagnation(self):
+        solver = TSP_solver_reheating_random_g.__new__(
+            TSP_solver_reheating_random_g
+        )
+        parameters = dict(TSP_solver_reheating_random_g.default_solver_parameters)
+        parameters.update({"Q_stuck": 2, "epsilon": 0.01})
+        schedule = solver._create_temperature_schedule(
+            {
+                "r": 0.9,
+                "seed": 8,
+                "K": 3,
+                "T0": 10.0,
+                "T_min": 1.0,
+            },
+            parameters,
+        )
+        temperatures = np.full(3, 10.0)
+        all_active = np.ones(3, dtype=bool)
+        temperatures, _ = schedule.advance(temperatures, 1000.0, all_active)
+        temperatures, second = schedule.advance(
+            temperatures,
+            995.0,
+            all_active,
+        )
+        self.assertEqual(second["stuck_count"], 1)
+
+        active = np.asarray([True, True, False])
+        _, changed = schedule.advance(temperatures, 990.0, active)
+        self.assertTrue(math.isnan(changed["relative_improvement"]))
+        self.assertEqual(changed["stuck_count"], 0)
+        self.assertEqual(changed["active_chains"], 2)
+
+    def test_random_growth_multiplier_must_exceed_one(self):
+        solver = TSP_solver_reheating_random_g.__new__(
+            TSP_solver_reheating_random_g
+        )
+        parameters = dict(TSP_solver_reheating_random_g.default_solver_parameters)
+        parameters["g_range_multiplier"] = 1.0
+        with self.assertRaises(ValueError):
+            solver._create_temperature_schedule(
+                {
+                    "r": 0.95,
+                    "seed": 1,
+                    "K": 2,
+                    "T0": 100.0,
+                    "T_min": 0.1,
+                },
+                parameters,
+            )
+
+        parameters["g_range_multiplier"] = float(np.finfo(np.float32).max)
+        with self.assertRaises(ValueError):
+            solver._create_temperature_schedule(
+                {
+                    "r": 0.95,
+                    "seed": 1,
+                    "K": 2,
+                    "T0": 100.0,
+                    "T_min": 0.1,
+                },
+                parameters,
+            )
+
+    def test_random_solver_inherits_from_scalar_reheating(self):
+        self.assertTrue(
+            issubclass(TSP_solver_reheating_random_g, TSP_solver_reheating)
+        )
+        self.assertFalse(
+            issubclass(TSP_solver_reheating_random_g, TSP_solver_basket)
+        )
 
 
 if __name__ == "__main__":

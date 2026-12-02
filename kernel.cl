@@ -136,6 +136,94 @@ __kernel void TSP_basic(global const float* coords,   // 2 * N: [x0, y0, x1, y1,
     rng_states[gid] = state;
 }
 
+__kernel void TSP_reheating_random_g(global const float* coords,
+                                    global ushort* cur_tours,
+                                    global ushort* best_tours,
+                                    global long* cur_lens,
+                                    global long* best_lens,
+                                    global const uint* K_buf,
+                                    global const uint* N_buf,
+                                    global uint* rng_states,
+                                    global const float* temperature_by_chain,
+                                    global const uint* steps_buf,
+                                    global const float* T_min_buf) {
+    uint gid = (uint)get_global_id(0);
+    uint K = K_buf[0];
+    if (gid >= K) {
+        return;
+    }
+
+    uint N = N_buf[0];
+    float temp = temperature_by_chain[gid];
+    float T_min = T_min_buf[0];
+    uint steps = steps_buf[0];
+    if (N < 4u || temp < T_min) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    global ushort* cur_tour = cur_tours + (ulong)gid * (ulong)N;
+    global ushort* best_tour = best_tours + (ulong)gid * (ulong)N;
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint idx = 0; idx < N; ++idx) {
+            best_tour[idx] = cur_tour[idx];
+        }
+    }
+
+    for (uint s = 0; s < steps; ++s) {
+        uint i = (uint)rand_int_range(&state, 0, (int)(N - 2u));
+        uint max_len = (N - 1u) - i;
+        if (max_len > N - 2u) {
+            max_len = N - 2u;
+        }
+        uint seg_len = (uint)rand_int_range(&state, 1, (int)max_len);
+        uint j = i + seg_len;
+
+        uint prev_i = (i == 0u) ? (N - 1u) : (i - 1u);
+        uint next_j = (j + 1u < N) ? (j + 1u) : 0u;
+        uint A = (uint)cur_tour[prev_i];
+        uint B = (uint)cur_tour[i];
+        uint C = (uint)cur_tour[j];
+        uint D = (uint)cur_tour[next_j];
+
+        int old_edges = dist_euc2d(coords, A, B) + dist_euc2d(coords, C, D);
+        int new_edges = dist_euc2d(coords, A, C) + dist_euc2d(coords, B, D);
+        int delta = new_edges - old_edges;
+
+        bool accept = false;
+        if (delta <= 0) {
+            accept = true;
+        } else if (temp > 1e-9f) {
+            float probability = exp(-(float)delta / temp);
+            accept = rand_uniform01(&state) < probability;
+        }
+
+        if (accept) {
+            reverse_segment(cur_tour, i, j);
+            cur_len += (long)delta;
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint idx = 0; idx < N; ++idx) {
+                    best_tour[idx] = cur_tour[idx];
+                }
+            }
+        }
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}
+
 __kernel void TSP_basket(global const float* coords,
                          global ushort* cur_tours,
                          global ushort* best_tours,
