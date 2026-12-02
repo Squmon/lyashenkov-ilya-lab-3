@@ -134,4 +134,115 @@ __kernel void TSP_basic(global const float* coords,   // 2 * N: [x0, y0, x1, y1,
     cur_lens[gid] = cur_len;
     best_lens[gid] = best_len;
     rng_states[gid] = state;
-}   
+}
+
+__kernel void TSP_basket(global const float* coords,
+                         global ushort* cur_tours,
+                         global ushort* best_tours,
+                         global long* cur_lens,
+                         global long* best_lens,
+                         global uint* rng_states,
+                         global float* basket_weights,
+                         uint K,
+                         uint N,
+                         uint B,
+                         float temp,
+                         uint steps,
+                         float decay,
+                         float improvement_bonus,
+                         float minimum_weight) {
+    uint gid = (uint)get_global_id(0);
+    if (gid >= K || N < 4u || B == 0u) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    global ushort* cur_tour = cur_tours + (ulong)gid * (ulong)N;
+    global ushort* best_tour = best_tours + (ulong)gid * (ulong)N;
+    global float* weights = basket_weights + (ulong)gid * (ulong)B;
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint idx = 0; idx < N; ++idx) {
+            best_tour[idx] = cur_tour[idx];
+        }
+    }
+
+    uint max_segment = N - 2u;
+    for (uint step = 0; step < steps; ++step) {
+        float weight_total = 0.0f;
+        for (uint basket = 0; basket < B; ++basket) {
+            weight_total += weights[basket];
+        }
+
+        uint chosen_basket;
+        if (weight_total > 0.0f) {
+            float target = rand_uniform01(&state) * weight_total;
+            float cumulative = 0.0f;
+            chosen_basket = B - 1u;
+            for (uint basket = 0; basket < B; ++basket) {
+                cumulative += weights[basket];
+                if (target < cumulative) {
+                    chosen_basket = basket;
+                    break;
+                }
+            }
+        } else {
+            chosen_basket = (uint)rand_int_range(&state, 0, (int)(B - 1u));
+        }
+
+        uint seg_min = 1u + (chosen_basket * max_segment) / B;
+        uint seg_max = 1u + ((chosen_basket + 1u) * max_segment) / B - 1u;
+        uint seg_len = (uint)rand_int_range(&state, (int)seg_min, (int)seg_max);
+        uint i = (uint)rand_int_range(&state, 0, (int)(N - 1u - seg_len));
+        uint j = i + seg_len;
+        uint prev_i = (i == 0u) ? (N - 1u) : (i - 1u);
+        uint next_j = (j + 1u < N) ? (j + 1u) : 0u;
+
+        uint A = (uint)cur_tour[prev_i];
+        uint city_b = (uint)cur_tour[i];
+        uint city_c = (uint)cur_tour[j];
+        uint D = (uint)cur_tour[next_j];
+        int old_edges = dist_euc2d(coords, A, city_b) + dist_euc2d(coords, city_c, D);
+        int new_edges = dist_euc2d(coords, A, city_c) + dist_euc2d(coords, city_b, D);
+        int delta = new_edges - old_edges;
+
+        bool accept = false;
+        if (delta <= 0) {
+            accept = true;
+        } else if (temp > 1e-9f) {
+            float probability = exp(-(float)delta / temp);
+            accept = rand_uniform01(&state) < probability;
+        }
+
+        if (accept) {
+            reverse_segment(cur_tour, i, j);
+            cur_len += (long)delta;
+            if (delta < 0) {
+                weights[chosen_basket] += improvement_bonus;
+            }
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint idx = 0; idx < N; ++idx) {
+                    best_tour[idx] = cur_tour[idx];
+                }
+            }
+        }
+    }
+
+    for (uint basket = 0; basket < B; ++basket) {
+        float decayed = weights[basket] * decay;
+        weights[basket] = fmax(decayed, minimum_weight);
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}

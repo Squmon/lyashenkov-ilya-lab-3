@@ -1,19 +1,36 @@
 import hashlib
+import json
 import math
+import platform
 import tempfile
+import time
 import zipfile
+from abc import ABC, abstractmethod
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pyopencl as cl
 
+from plotting import plot_history, plot_tour
+
 mf = cl.mem_flags
 NN_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+LOG_DTYPE = np.dtype(
+    [
+        ("temperature", np.float64),
+        ("current_length", np.float64),
+        ("best_length", np.int64),
+        ("gap_percent", np.float64),
+    ]
+)
 
 
-def load_tsp_coords(tsp_path: str) -> np.ndarray:
-    """Читает координаты (x, y) из файла формата TSPLIB / Waterloo (.tsp) -> float32[2*N]."""
+def load_tsp_instance(tsp_path: str) -> tuple[np.ndarray, np.ndarray]:
+    """Читает идентификаторы городов и координаты из файла TSPLIB / Waterloo."""
     coords = []
+    city_ids = []
     in_coords = False
 
     with open(tsp_path, "r", encoding="utf-8") as f:
@@ -30,14 +47,25 @@ def load_tsp_coords(tsp_path: str) -> np.ndarray:
             if in_coords:
                 parts = s.split()
                 if len(parts) >= 3:
+                    city_ids.append(int(parts[0]))
                     x = float(parts[1])
                     y = float(parts[2])
                     coords.append((x, y))
 
     if not coords:
         raise ValueError(f"Не удалось прочитать координаты из {tsp_path}")
+    if len(set(city_ids)) != len(city_ids):
+        raise ValueError(f"Идентификаторы городов должны быть уникальны: {tsp_path}")
 
-    return np.asarray(coords, dtype=np.float32).reshape(-1)
+    coords_flat = np.asarray(coords, dtype=np.float32).reshape(-1)
+    if not np.isfinite(coords_flat).all():
+        raise ValueError(f"Координаты должны быть конечными числами: {tsp_path}")
+    return coords_flat, np.asarray(city_ids, dtype=np.int64)
+
+
+def load_tsp_coords(tsp_path: str) -> np.ndarray:
+    """Читает координаты (x, y) из файла формата TSPLIB / Waterloo (.tsp) -> float32[2*N]."""
+    return load_tsp_instance(tsp_path)[0]
 
 
 class _SpatialGrid:
@@ -264,34 +292,65 @@ def random_tour(n: int, rng: np.random.Generator) -> np.ndarray:
     return rng.permutation(np.arange(n, dtype=np.uint16))
 
 
-class TSP_solver_basic:
-    def __init__(self, path: str = "kernel.cl", device_index: int = 0) -> None:
+class AbstractTSPSolver(ABC):
+    """Shared OpenCL lifecycle and standardized experiment persistence."""
+
+    default_solver_parameters: dict[str, object] = {}
+
+    def __init__(
+        self,
+        path: str = "kernel.cl",
+        device_index: int = 0,
+        output_dir: str | Path | None = None,
+    ) -> None:
         platforms = cl.get_platforms()
         if not platforms:
             raise RuntimeError("Не найдено ни одной платформы OpenCL")
 
-        # Берём первое доступное устройство (на системе с GTX 1050 Ti обычно GPU)
         devices = []
-        for p in platforms:
-            devices.extend(p.get_devices())
+        for platform_info in platforms:
+            devices.extend(platform_info.get_devices())
         if not devices:
             raise RuntimeError("Не найдено ни одного устройства OpenCL")
 
-        dev = devices[min(device_index, len(devices) - 1)]
-        self.ctx = cl.Context([dev])
+        self.device = devices[min(device_index, len(devices) - 1)]
+        self.ctx = cl.Context([self.device])
         self.queue = cl.CommandQueue(self.ctx)
+        kernel_path = Path(path)
+        self.kernel_path = kernel_path.resolve()
+        self.output_dir = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
+        self.constructor_parameters = {
+            "kernel_path": str(self.kernel_path),
+            "device_index": int(device_index),
+            "output_dir": str(self.output_dir.resolve()),
+        }
 
-        with open(path, "r", encoding="utf-8") as f:
-            source = f.read()
-
+        with kernel_path.open("r", encoding="utf-8") as kernel_file:
+            source = kernel_file.read()
         self.program = cl.Program(self.ctx, source).build()
-        self.tsp_kernel = self.program.TSP_basic
+        self.tsp_kernel = getattr(self.program, self.kernel_name)
 
-    def ccb(self, array, dtype=None):  # constant / read-only buffer
+    @property
+    @abstractmethod
+    def kernel_name(self) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _solve(
+        self,
+        tsp_path: str,
+        coords_flat: np.ndarray,
+        n_cities: int,
+        config: dict[str, object],
+        solver_parameters: dict[str, object],
+    ) -> tuple[np.ndarray, int, list[tuple[float, float, int, float]]]:
+        raise NotImplementedError
+
+    def ccb(self, array, dtype=None):
         arr = np.asarray(array, dtype=dtype) if dtype is not None else np.asarray(array)
         return cl.Buffer(self.ctx, mf.COPY_HOST_PTR | mf.READ_ONLY, hostbuf=arr)
 
-    def cdb(self, array, dtype=None):  # read/write buffer
+    def cdb(self, array, dtype=None):
         arr = np.asarray(array, dtype=dtype) if dtype is not None else np.asarray(array)
         return cl.Buffer(self.ctx, mf.COPY_HOST_PTR | mf.READ_WRITE, hostbuf=arr)
 
@@ -301,8 +360,8 @@ class TSP_solver_basic:
         K: int,
         N: int,
         tsp_path: str,
-        init_mode: str = "nn",
-        seed: int = 42,
+        init_mode: str,
+        seed: int,
     ) -> np.ndarray:
         rng = np.random.default_rng(seed)
         tours = np.empty((K, N), dtype=np.uint16)
@@ -327,8 +386,55 @@ class TSP_solver_basic:
                 tours[k] = random_tour(N, rng)
         else:
             raise ValueError(f"Неизвестный режим инициализации: {init_mode}")
-
         return tours.reshape(-1)
+
+    @staticmethod
+    def save_solution(path: str | Path, solution: np.ndarray) -> None:
+        """Save city numbers to a text file or an NPZ archive."""
+        solution_path = Path(path)
+        solution_path.parent.mkdir(parents=True, exist_ok=True)
+        cities = np.asarray(solution, dtype=np.int64).reshape(-1)
+        if solution_path.suffix.lower() == ".npz":
+            np.savez_compressed(solution_path, solution=cities)
+        else:
+            np.savetxt(solution_path, cities, fmt="%d")
+
+    @staticmethod
+    def load_solution(path: str | Path) -> np.ndarray:
+        """Load a solution file, or the latest run archive from a date directory."""
+        solution_path = Path(path)
+        if solution_path.is_dir():
+            archives = list(solution_path.rglob("*.npz"))
+            if archives:
+                solution_path = max(archives, key=lambda candidate: candidate.stat().st_mtime_ns)
+            else:
+                text_solutions = list(solution_path.rglob("*_solution.txt"))
+                if not text_solutions:
+                    raise FileNotFoundError(f"В директории нет решений: {solution_path}")
+                solution_path = max(
+                    text_solutions,
+                    key=lambda candidate: candidate.stat().st_mtime_ns,
+                )
+        if solution_path.suffix.lower() == ".npz":
+            with np.load(solution_path, allow_pickle=False) as archive:
+                if "solution" not in archive:
+                    raise ValueError(f"В архиве нет массива solution: {solution_path}")
+                return np.asarray(archive["solution"], dtype=np.int64).reshape(-1)
+        return np.loadtxt(solution_path, dtype=np.int64, comments="#", ndmin=1).reshape(-1)
+
+    @staticmethod
+    def _log_temperature(
+        temperature: float,
+        mean_current: float,
+        best_length: int,
+        gap_percent: float,
+        enabled: bool,
+    ) -> None:
+        if enabled:
+            print(
+                f"T={temperature:8.4f} | cur_mean={mean_current:10.1f} | "
+                f"best={best_length:9d} | gap={gap_percent:6.2f}%"
+            )
 
     def __call__(
         self,
@@ -342,110 +448,501 @@ class TSP_solver_basic:
         init_mode: str = "nn",
         seed: int = 42,
         local_size: int | None = None,
+        console_logging: bool = True,
+        **solver_parameters,
     ):
-        coords_flat = load_tsp_coords(tsp_path)
-        N = len(coords_flat) // 2
+        if not isinstance(console_logging, bool):
+            raise TypeError("console_logging должен иметь тип bool")
+        coords_flat, city_ids = load_tsp_instance(tsp_path)
+        N = len(city_ids)
+        if N < 4:
+            raise ValueError("Для 2-opt требуется не менее четырех городов")
+        if N > np.iinfo(np.uint16).max + 1:
+            raise ValueError("OpenCL uint16-маршрут поддерживает не более 65536 городов")
+        if K < 1 or steps_per_temp < 1:
+            raise ValueError("K и steps_per_temp должны быть положительными")
+        if not math.isfinite(opt_length) or opt_length <= 0:
+            raise ValueError("opt_length должен быть положительным конечным числом")
+        if not all(math.isfinite(value) for value in (T0, T_min, r)):
+            raise ValueError("Параметры температуры должны быть конечными числами")
+        if T0 < T_min or T_min <= 0 or not 0 < r < 1:
+            raise ValueError("Требуются T0 >= T_min > 0 и 0 < r < 1")
+        if local_size is not None and (
+            local_size < 1 or local_size > self.device.max_work_group_size
+        ):
+            raise ValueError(
+                f"local_size должен быть от 1 до {self.device.max_work_group_size}"
+            )
 
-        rng = np.random.default_rng(seed)
+        config: dict[str, object] = {
+            "K": int(K),
+            "T0": float(T0),
+            "T_min": float(T_min),
+            "r": float(r),
+            "steps_per_temp": int(steps_per_temp),
+            "init_mode": init_mode,
+            "seed": int(seed),
+            "local_size": local_size,
+            "opt_length": float(opt_length),
+            "console_logging": console_logging,
+        }
+        resolved_solver_parameters = {
+            **self.default_solver_parameters,
+            **solver_parameters,
+        }
+        started_at = datetime.now().astimezone()
+        start_time = time.perf_counter()
+        best_tour, best_length, history = self._solve(
+            tsp_path=tsp_path,
+            coords_flat=coords_flat,
+            n_cities=N,
+            config=config,
+            solver_parameters=resolved_solver_parameters,
+        )
+        runtime_seconds = time.perf_counter() - start_time
+
+        best_tour = np.asarray(best_tour, dtype=np.int64).reshape(-1)
+        if best_tour.size != N or not np.array_equal(
+            np.sort(best_tour), np.arange(N, dtype=np.int64)
+        ):
+            raise RuntimeError("Солвер вернул маршрут, который не является перестановкой городов")
+        actual_gap = (best_length - opt_length) / opt_length * 100.0
+        log_array = np.empty(len(history), dtype=LOG_DTYPE)
+        log_array[:] = history
+        if len(log_array) == 0:
+            raise RuntimeError("Солвер завершился без температурных записей")
+
+        finished_at = datetime.now().astimezone()
+        timestamp = started_at.strftime("%Y-%m-%d_%H-%M-%S")
+        task_name = Path(tsp_path).stem
+        run_stem = f"{task_name}_{self.__class__.__name__}_{timestamp}"
+        date_directory = started_at.strftime("%Y-%m-%d")
+        date_dir = self.output_dir / task_name / date_directory
+        date_dir.mkdir(parents=True, exist_ok=True)
+        run_directory_name = f"{started_at.strftime('%H-%M-%S')}_{self.__class__.__name__}"
+        suffix = 2
+        original_directory_name = run_directory_name
+        while (date_dir / run_directory_name).exists():
+            run_directory_name = f"{original_directory_name}_{suffix:02d}"
+            suffix += 1
+        run_dir = date_dir / run_directory_name
+        run_dir.mkdir()
+
+        npz_path = run_dir / f"{run_stem}.npz"
+        solution_path = run_dir / f"{run_stem}_solution.txt"
+        history_plot_path = run_dir / f"{run_stem}_length_vs_temperature.png"
+        tour_plot_path = run_dir / f"{run_stem}_best_tour.png"
+        report_path = run_dir / f"{run_stem}_run.txt"
+        solution_city_ids = city_ids[best_tour]
+        metadata = {
+            "solver_class": self.__class__.__name__,
+            "constructor_parameters": self.constructor_parameters,
+            "run_parameters": {
+                **config,
+                **resolved_solver_parameters,
+            },
+            "method": {
+                "distance": "EUC_2D, Euclidean distance rounded to the nearest integer",
+                "neighborhood": "2-opt segment reversal with a four-edge delta",
+                "temperature_schedule": "T <- r*T while T >= T_min",
+                "stopping_rule": "Stop when the next temperature is below T_min",
+            },
+            "input_file": str(Path(tsp_path).resolve()),
+            "input_sha256": hashlib.sha256(Path(tsp_path).read_bytes()).hexdigest(),
+            "run_date": date_directory,
+            "output_directory": str(run_dir.resolve()),
+            "run_directory_name": run_directory_name,
+            "started_at": started_at.isoformat(),
+            "finished_at": finished_at.isoformat(),
+            "runtime_seconds": runtime_seconds,
+            "final_length": int(best_length),
+            "gap_percent": actual_gap,
+            "computer": {
+                "hostname": platform.node(),
+                "platform": platform.platform(),
+                "processor": platform.processor(),
+            },
+            "opencl_device": {
+                "name": self.device.name.strip(),
+                "vendor": self.device.vendor.strip(),
+                "version": self.device.version.strip(),
+                "platform": self.device.platform.name.strip(),
+            },
+            "artifacts": {
+                "archive": str(npz_path),
+                "solution": str(solution_path),
+                "length_plot": str(history_plot_path),
+                "tour_plot": str(tour_plot_path),
+                "run_report": str(report_path),
+            },
+        }
+        np.savez_compressed(
+            npz_path,
+            logs=log_array,
+            solution=solution_city_ids,
+            solution_indices=best_tour.astype(np.uint32),
+            metadata_json=np.asarray(json.dumps(metadata, indent=2, default=str)),
+        )
+        self.save_solution(solution_path, solution_city_ids)
+        plot_history(log_array, history_plot_path)
+        plot_tour(coords_flat, best_tour, tour_plot_path)
+
+        with report_path.open("w", encoding="utf-8") as report:
+            report.write(f"Solver: {self.__class__.__name__}\n")
+            report.write(f"Input: {Path(tsp_path).name}\n")
+            report.write(f"Started: {started_at.isoformat()}\n")
+            report.write(f"Runtime: {runtime_seconds:.3f} seconds\n")
+            report.write(f"Computer: {platform.node()} ({platform.platform()})\n")
+            report.write(f"OpenCL device: {self.device.name.strip()}\n")
+            report.write(f"Constructor parameters: {json.dumps(self.constructor_parameters)}\n")
+            report.write(
+                f"Run parameters: {json.dumps(metadata['run_parameters'], sort_keys=True)}\n"
+            )
+            report.write(
+                "Method: simulated annealing with EUC_2D distances and 2-opt reversal; "
+                "delta is computed from the four changed edges.\n"
+            )
+            report.write(
+                f"Initialization: {init_mode}; {K} independent chains; "
+                f"{steps_per_temp} moves per temperature.\n"
+            )
+            report.write(
+                f"Cooling: T <- {r:g} * T, starting at {T0:g}, stopping below {T_min:g}.\n"
+            )
+            if "B" in resolved_solver_parameters:
+                report.write(
+                    "Move lengths are selected from weighted baskets; accepted improvements "
+                    "increase the selected weight, then weights decay each temperature.\n"
+                )
+            report.write(f"Final length: {best_length}\n")
+            report.write(f"Optimal length: {opt_length:g}\n")
+            report.write(f"Gap: {actual_gap:.4f}%\n\n")
+            report.write(f"City-number tour: {solution_path.name}\n")
+            report.write("Conclusions: higher T0 permits more uphill moves; r closer to 1 "
+                         "cools more gradually, while smaller r cools faster and can freeze "
+                         "the search early.\n")
+            if best_length == opt_length:
+                report.write("This run reached the known reference optimum, so its final gap is 0%.\n\n")
+            else:
+                report.write(
+                    "Any remaining gap is consistent with the finite move budget and cooling "
+                    "schedule; try more steps or slower cooling to explore further.\n\n"
+                )
+            report.write("Temperature | Mean current length | Best length | Gap (%)\n")
+            for row in log_array:
+                report.write(
+                    f"{row['temperature']:.6g} | {row['current_length']:.2f} | "
+                    f"{row['best_length']} | {row['gap_percent']:.4f}\n"
+                )
+
+        if console_logging:
+            print(f"Final best length: {best_length} | gap={actual_gap:.4f}%")
+            print(f"Saved run: {npz_path}")
+        return best_tour.astype(np.uint16), int(best_length), history
+
+
+class TSP_solver_basic(AbstractTSPSolver):
+    @property
+    def kernel_name(self) -> str:
+        return "TSP_basic"
+
+    def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
+        if solver_parameters:
+            raise TypeError(f"Неизвестные параметры TSP_solver_basic: {sorted(solver_parameters)}")
+
+        K = config["K"]
+        N = n_cities
         init_tours_flat = self._init_tours(
             coords_flat,
             K,
             N,
             tsp_path=tsp_path,
-            init_mode=init_mode,
-            seed=seed,
+            init_mode=config["init_mode"],
+            seed=config["seed"],
         )
+        rng = np.random.default_rng(config["seed"])
         rng_states_host = rng.integers(1, np.iinfo(np.uint32).max, size=K, dtype=np.uint32)
-
         cur_lens_host = np.full(K, -1, dtype=np.int64)
         best_lens_host = np.full(K, np.iinfo(np.int64).max, dtype=np.int64)
+        buffers = []
 
-        # Буферы на устройстве
-        coords_buf = self.ccb(coords_flat, np.float32)
-        cur_tours_buf = self.cdb(init_tours_flat, np.uint16)
-        best_tours_buf = self.cdb(init_tours_flat.copy(), np.uint16)
-        cur_lens_buf = self.cdb(cur_lens_host, np.int64)
-        best_lens_buf = self.cdb(best_lens_host, np.int64)
-        rng_states_buf = self.cdb(rng_states_host, np.uint32)
-
-        pK_buf = self.ccb([K], np.uint32)
-        pN_buf = self.ccb([N], np.uint32)
-        pSteps_buf = self.ccb([steps_per_temp], np.uint32)
-
-        global_size = (int(math.ceil(K / (local_size or 64)) * (local_size or 64)),) if local_size else (K,)
-        wg_size = (local_size,) if local_size else None
-
-        T = float(T0)
-        history = []
-
-        while T >= T_min:
-            pT_buf = self.ccb([T], np.float32)
-
-            self.tsp_kernel(
-                self.queue,
-                global_size,
-                wg_size,
-                coords_buf,
-                cur_tours_buf,
-                best_tours_buf,
-                cur_lens_buf,
-                best_lens_buf,
-                pK_buf,
-                pN_buf,
-                rng_states_buf,
-                pT_buf,
-                pSteps_buf,
+        try:
+            coords_buf = self.ccb(coords_flat, np.float32)
+            cur_tours_buf = self.cdb(init_tours_flat, np.uint16)
+            best_tours_buf = self.cdb(init_tours_flat.copy(), np.uint16)
+            cur_lens_buf = self.cdb(cur_lens_host, np.int64)
+            best_lens_buf = self.cdb(best_lens_host, np.int64)
+            rng_states_buf = self.cdb(rng_states_host, np.uint32)
+            pK_buf = self.ccb([K], np.uint32)
+            pN_buf = self.ccb([N], np.uint32)
+            pSteps_buf = self.ccb([config["steps_per_temp"]], np.uint32)
+            buffers.extend(
+                (
+                    coords_buf,
+                    cur_tours_buf,
+                    best_tours_buf,
+                    cur_lens_buf,
+                    best_lens_buf,
+                    rng_states_buf,
+                    pK_buf,
+                    pN_buf,
+                    pSteps_buf,
+                )
             )
 
-            cl.enqueue_copy(self.queue, cur_lens_host, cur_lens_buf)
-            cl.enqueue_copy(self.queue, best_lens_host, best_lens_buf)
+            local_size = config["local_size"]
+            global_size = (
+                (int(math.ceil(K / local_size) * local_size),)
+                if local_size
+                else (K,)
+            )
+            work_group_size = (local_size,) if local_size else None
+            T = config["T0"]
+            history = []
+
+            while T >= config["T_min"]:
+                pT_buf = self.ccb([T], np.float32)
+                try:
+                    self.tsp_kernel(
+                        self.queue,
+                        global_size,
+                        work_group_size,
+                        coords_buf,
+                        cur_tours_buf,
+                        best_tours_buf,
+                        cur_lens_buf,
+                        best_lens_buf,
+                        pK_buf,
+                        pN_buf,
+                        rng_states_buf,
+                        pT_buf,
+                        pSteps_buf,
+                    )
+                    cl.enqueue_copy(self.queue, cur_lens_host, cur_lens_buf)
+                    cl.enqueue_copy(self.queue, best_lens_host, best_lens_buf)
+                    self.queue.finish()
+                finally:
+                    pT_buf.release()
+
+                best_global = int(best_lens_host.min())
+                mean_cur = float(cur_lens_host.mean())
+                gap_pct = (best_global - config["opt_length"]) / config["opt_length"] * 100.0
+                history.append((T, mean_cur, best_global, gap_pct))
+                self._log_temperature(T, mean_cur, best_global, gap_pct, config["console_logging"])
+                T *= config["r"]
+
+            best_chain = int(np.argmin(best_lens_host))
+            all_best_tours = np.empty(K * N, dtype=np.uint16)
+            cl.enqueue_copy(self.queue, all_best_tours, best_tours_buf)
             self.queue.finish()
-            pT_buf.release()
+            best_tour = all_best_tours[best_chain * N : (best_chain + 1) * N].copy()
+            best_length = int(best_lens_host[best_chain])
+            return best_tour, best_length, history
+        finally:
+            self.queue.finish()
+            for buffer in buffers:
+                buffer.release()
 
-            best_global = int(best_lens_host.min())
-            mean_cur = float(cur_lens_host.mean())
-            gap_pct = (best_global - opt_length) / opt_length * 100.0
 
-            history.append((T, mean_cur, best_global, gap_pct))
-            print(f"T={T:8.4f} | cur_mean={mean_cur:10.1f} | best={best_global:9d} | gap={gap_pct:6.2f}%")
+class TSP_solver_basket(AbstractTSPSolver):
+    """Simulated annealing with adaptive weights for reversal-length baskets."""
 
-            T *= r
+    default_solver_parameters = {
+        "B": 6,
+        "initial_weight": 1.0,
+        "improvement_bonus": 1.0,
+        "decay": 0.95,
+        "minimum_weight": 0.0,
+    }
 
-        # Забираем лучший маршрут победившей цепи
-        best_chain = int(np.argmin(best_lens_host))
-        all_best_tours = np.empty(K * N, dtype=np.uint16)
-        cl.enqueue_copy(self.queue, all_best_tours, best_tours_buf)
-        self.queue.finish()
+    @property
+    def kernel_name(self) -> str:
+        return "TSP_basket"
 
-        best_tour = all_best_tours[best_chain * N : (best_chain + 1) * N].copy()
-        best_len = int(best_lens_host[best_chain])
+    def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
+        allowed_parameters = {
+            "B",
+            "initial_weight",
+            "improvement_bonus",
+            "decay",
+            "minimum_weight",
+        }
+        unknown = set(solver_parameters) - allowed_parameters
+        if unknown:
+            raise TypeError(f"Неизвестные параметры TSP_solver_basket: {sorted(unknown)}")
 
-        # Явно освобождаем буферы
-        for buf in (
-            coords_buf,
-            cur_tours_buf,
-            best_tours_buf,
-            cur_lens_buf,
-            best_lens_buf,
-            rng_states_buf,
-            pK_buf,
-            pN_buf,
-            pSteps_buf,
-        ):
-            buf.release()
+        K = config["K"]
+        N = n_cities
+        basket_count = int(solver_parameters["B"])
+        initial_weight = float(solver_parameters["initial_weight"])
+        improvement_bonus = float(solver_parameters["improvement_bonus"])
+        decay = float(solver_parameters["decay"])
+        minimum_weight = float(solver_parameters["minimum_weight"])
+        if basket_count != solver_parameters["B"]:
+            raise ValueError("B должен быть целым числом")
+        if not 1 <= basket_count <= N - 2:
+            raise ValueError(f"B должно быть от 1 до N-2 ({N - 2})")
+        if not math.isfinite(initial_weight) or initial_weight <= 0:
+            raise ValueError("initial_weight должен быть положительным конечным числом")
+        if not math.isfinite(improvement_bonus) or improvement_bonus < 0:
+            raise ValueError("improvement_bonus должен быть неотрицательным конечным числом")
+        if not math.isfinite(decay) or not 0 < decay <= 1:
+            raise ValueError("decay должен быть в диапазоне (0, 1]")
+        if not math.isfinite(minimum_weight) or minimum_weight < 0:
+            raise ValueError("minimum_weight должен быть неотрицательным конечным числом")
+        if minimum_weight > initial_weight:
+            raise ValueError("minimum_weight не должен превышать initial_weight")
+        float32_max = np.finfo(np.float32).max
+        if max(initial_weight, improvement_bonus, minimum_weight) > float32_max:
+            raise ValueError("Весовые параметры должны помещаться в float32")
 
-        return best_tour, best_len, history
+        init_tours_flat = self._init_tours(
+            coords_flat,
+            K,
+            N,
+            tsp_path=tsp_path,
+            init_mode=config["init_mode"],
+            seed=config["seed"],
+        )
+        rng = np.random.default_rng(config["seed"])
+        rng_states_host = rng.integers(1, np.iinfo(np.uint32).max, size=K, dtype=np.uint32)
+        weights_host = np.full(K * basket_count, initial_weight, dtype=np.float32)
+        cur_lens_host = np.full(K, -1, dtype=np.int64)
+        best_lens_host = np.full(K, np.iinfo(np.int64).max, dtype=np.int64)
+        buffers = []
+
+        try:
+            coords_buf = self.ccb(coords_flat, np.float32)
+            cur_tours_buf = self.cdb(init_tours_flat, np.uint16)
+            best_tours_buf = self.cdb(init_tours_flat.copy(), np.uint16)
+            cur_lens_buf = self.cdb(cur_lens_host, np.int64)
+            best_lens_buf = self.cdb(best_lens_host, np.int64)
+            rng_states_buf = self.cdb(rng_states_host, np.uint32)
+            basket_weights_buf = self.cdb(weights_host, np.float32)
+            buffers.extend(
+                (
+                    coords_buf,
+                    cur_tours_buf,
+                    best_tours_buf,
+                    cur_lens_buf,
+                    best_lens_buf,
+                    rng_states_buf,
+                    basket_weights_buf,
+                )
+            )
+
+            local_size = config["local_size"]
+            global_size = (
+                (int(math.ceil(K / local_size) * local_size),)
+                if local_size
+                else (K,)
+            )
+            work_group_size = (local_size,) if local_size else None
+            T = config["T0"]
+            history = []
+
+            while T >= config["T_min"]:
+                self.tsp_kernel(
+                    self.queue,
+                    global_size,
+                    work_group_size,
+                    coords_buf,
+                    cur_tours_buf,
+                    best_tours_buf,
+                    cur_lens_buf,
+                    best_lens_buf,
+                    rng_states_buf,
+                    basket_weights_buf,
+                    np.uint32(K),
+                    np.uint32(N),
+                    np.uint32(basket_count),
+                    np.float32(T),
+                    np.uint32(config["steps_per_temp"]),
+                    np.float32(decay),
+                    np.float32(improvement_bonus),
+                    np.float32(minimum_weight),
+                )
+                cl.enqueue_copy(self.queue, cur_lens_host, cur_lens_buf)
+                cl.enqueue_copy(self.queue, best_lens_host, best_lens_buf)
+                self.queue.finish()
+
+                best_global = int(best_lens_host.min())
+                mean_cur = float(cur_lens_host.mean())
+                gap_pct = (best_global - config["opt_length"]) / config["opt_length"] * 100.0
+                history.append((T, mean_cur, best_global, gap_pct))
+                self._log_temperature(T, mean_cur, best_global, gap_pct, config["console_logging"])
+                T *= config["r"]
+
+            best_chain = int(np.argmin(best_lens_host))
+            all_best_tours = np.empty(K * N, dtype=np.uint16)
+            cl.enqueue_copy(self.queue, all_best_tours, best_tours_buf)
+            self.queue.finish()
+            best_tour = all_best_tours[best_chain * N : (best_chain + 1) * N].copy()
+            best_length = int(best_lens_host[best_chain])
+            return best_tour, best_length, history
+        finally:
+            self.queue.finish()
+            for buffer in buffers:
+                buffer.release()
+
+
+# if __name__ == "__main__":
+#     solver = TSP_solver_basic(path="kernel.cl")
+#     best_tour, best_len, hist = solver(
+#         tsp_path="data/ei8246.tsp",
+#         opt_length=206_171,
+#         K=200,
+#         T0=2000.0,
+#         T_min=0.05,
+#         r=0.98,
+#         steps_per_temp=5000,
+#         init_mode="nn",
+#     )
+#     print("Final best length:", best_len)
+
+
+if __name__ == "__main__" and False:
+    solver = TSP_solver_basket(path="kernel.cl")
+    best_tour, best_len, hist = solver(
+        tsp_path="data/qa194.tsp",
+        opt_length=206_171,
+        K=200,
+        T0=2000.0,
+        T_min=0.05,
+        r=0.999,
+        steps_per_temp=5000,
+        init_mode="random",
+    )
+    print("Final best length:", best_len)
 
 
 if __name__ == "__main__":
     solver = TSP_solver_basic(path="kernel.cl")
     best_tour, best_len, hist = solver(
-        tsp_path="data/ei8246.tsp",
-        opt_length=206_171,
+        tsp_path="data/rw1621.tsp",
+        opt_length=26_051,
         K=200,
-        T0=2000.0,
+        T0=20.0,
+        T_min=0.001,
+        r=0.995,
+        steps_per_temp=20200,
+        init_mode="nn",
+        # decay = 0.5
+
+    )
+    print("Final best length:", best_len)
+
+
+
+if __name__ == "__main__" and False:
+    solver = TSP_solver_basic(path="kernel.cl")
+    best_tour, best_len, hist = solver(
+        tsp_path="data/qa194.tsp",
+        opt_length=9_352,
+        K=200,
+        T0=600.0,
         T_min=0.05,
-        r=0.98,
+        r=0.99,
         steps_per_temp=5000,
         init_mode="nn",
     )
