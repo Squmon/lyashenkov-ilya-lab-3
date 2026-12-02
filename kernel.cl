@@ -334,3 +334,260 @@ __kernel void TSP_basket(global const float* coords,
     best_lens[gid] = best_len;
     rng_states[gid] = state;
 }
+
+inline int knn_pair_greater(int distance_a, uint city_a,
+                            int distance_b, uint city_b) {
+    return distance_a > distance_b ||
+           (distance_a == distance_b && city_a > city_b);
+}
+
+inline int knn_pair_less(int distance_a, uint city_a,
+                         int distance_b, uint city_b) {
+    return distance_a < distance_b ||
+           (distance_a == distance_b && city_a < city_b);
+}
+
+__kernel void build_knn(global const float* coords,
+                        global const uint* N_buf,
+                        global const uint* M_buf,
+                        global ushort* knn,
+                        global int* knn_distances) {
+    uint city = (uint)get_global_id(0);
+    uint N = N_buf[0];
+    uint M = M_buf[0];
+    if (city >= N || M == 0u || M >= N) {
+        return;
+    }
+
+    ulong row_offset = (ulong)city * (ulong)M;
+    uint heap_size = 0u;
+    for (uint other = 0u; other < N; ++other) {
+        if (other == city) {
+            continue;
+        }
+
+        int candidate_distance = dist_euc2d(coords, city, other);
+        ulong candidate_index = row_offset + (ulong)heap_size;
+        if (heap_size < M) {
+            knn[candidate_index] = (ushort)other;
+            knn_distances[candidate_index] = candidate_distance;
+            uint child = heap_size;
+            ++heap_size;
+            while (child > 0u) {
+                uint parent = (child - 1u) / 2u;
+                ulong child_index = row_offset + (ulong)child;
+                ulong parent_index = row_offset + (ulong)parent;
+                uint child_city = (uint)knn[child_index];
+                uint parent_city = (uint)knn[parent_index];
+                if (!knn_pair_greater(
+                        knn_distances[child_index], child_city,
+                        knn_distances[parent_index], parent_city)) {
+                    break;
+                }
+                ushort city_tmp = knn[child_index];
+                knn[child_index] = knn[parent_index];
+                knn[parent_index] = city_tmp;
+                int distance_tmp = knn_distances[child_index];
+                knn_distances[child_index] = knn_distances[parent_index];
+                knn_distances[parent_index] = distance_tmp;
+                child = parent;
+            }
+        } else {
+            ulong root_index = row_offset;
+            uint root_city = (uint)knn[root_index];
+            if (!knn_pair_less(
+                    candidate_distance, other,
+                    knn_distances[root_index], root_city)) {
+                continue;
+            }
+
+            knn[root_index] = (ushort)other;
+            knn_distances[root_index] = candidate_distance;
+            uint parent = 0u;
+            while (true) {
+                uint left = 2u * parent + 1u;
+                if (left >= M) {
+                    break;
+                }
+                uint right = left + 1u;
+                uint farther_child = left;
+                ulong left_index = row_offset + (ulong)left;
+                if (right < M) {
+                    ulong right_index = row_offset + (ulong)right;
+                    if (knn_pair_greater(
+                            knn_distances[right_index],
+                            (uint)knn[right_index],
+                            knn_distances[left_index],
+                            (uint)knn[left_index])) {
+                        farther_child = right;
+                    }
+                }
+
+                ulong parent_index = row_offset + (ulong)parent;
+                ulong child_index = row_offset + (ulong)farther_child;
+                if (!knn_pair_greater(
+                        knn_distances[child_index], (uint)knn[child_index],
+                        knn_distances[parent_index], (uint)knn[parent_index])) {
+                    break;
+                }
+                ushort city_tmp = knn[child_index];
+                knn[child_index] = knn[parent_index];
+                knn[parent_index] = city_tmp;
+                int distance_tmp = knn_distances[child_index];
+                knn_distances[child_index] = knn_distances[parent_index];
+                knn_distances[parent_index] = distance_tmp;
+                parent = farther_child;
+            }
+        }
+    }
+}
+
+__kernel void initialize_knn_positions(global const ushort* cur_tours,
+                                       global ushort* positions,
+                                       global const uint* K_buf,
+                                       global const uint* N_buf) {
+    ulong gid = (ulong)get_global_id(0);
+    uint K = K_buf[0];
+    uint N = N_buf[0];
+    ulong total = (ulong)K * (ulong)N;
+    if (gid >= total || N == 0u) {
+        return;
+    }
+
+    uint chain = (uint)(gid / (ulong)N);
+    uint index = (uint)(gid % (ulong)N);
+    ulong chain_offset = (ulong)chain * (ulong)N;
+    uint city = (uint)cur_tours[gid];
+    positions[chain_offset + (ulong)city] = (ushort)index;
+}
+
+inline void reverse_knn_segment(global ushort* tour,
+                                global ushort* positions,
+                                uint N,
+                                uint chain,
+                                uint i,
+                                uint j) {
+    uint left = i;
+    uint right = j;
+    while (left < right) {
+        ushort city_tmp = tour[left];
+        tour[left] = tour[right];
+        tour[right] = city_tmp;
+        ++left;
+        --right;
+    }
+
+    ulong chain_offset = (ulong)chain * (ulong)N;
+    for (uint index = i; index <= j; ++index) {
+        uint city = (uint)tour[index];
+        positions[chain_offset + (ulong)city] = (ushort)index;
+    }
+}
+
+__kernel void TSP_knn(global const float* coords,
+                      global ushort* cur_tours,
+                      global ushort* best_tours,
+                      global long* cur_lens,
+                      global long* best_lens,
+                      global const uint* K_buf,
+                      global const uint* N_buf,
+                      global uint* rng_states,
+                      global const float* temp_buf,
+                      global const uint* steps_buf,
+                      global const ushort* knn,
+                      global ushort* positions,
+                      global const uint* M_buf,
+                      global const float* knn_probability_buf) {
+    uint gid = (uint)get_global_id(0);
+    uint K = K_buf[0];
+    uint N = N_buf[0];
+    uint M = M_buf[0];
+    float temp = temp_buf[0];
+    uint steps = steps_buf[0];
+    float knn_probability = knn_probability_buf[0];
+    if (gid >= K || N < 4u || M == 0u || M >= N) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    ulong chain_offset = (ulong)gid * (ulong)N;
+    global ushort* cur_tour = cur_tours + chain_offset;
+    global ushort* best_tour = best_tours + chain_offset;
+    global ushort* chain_positions = positions + chain_offset;
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint index = 0u; index < N; ++index) {
+            best_tour[index] = cur_tour[index];
+        }
+    }
+
+    for (uint step = 0u; step < steps; ++step) {
+        uint i;
+        uint j;
+        bool selected_knn_move = false;
+        if (rand_uniform01(&state) < knn_probability) {
+            uint idx_a = (uint)rand_int_range(&state, 0, (int)(N - 1u));
+            uint city_a = (uint)cur_tour[idx_a];
+            uint slot = (uint)rand_int_range(&state, 0, (int)(M - 1u));
+            ulong neighbor_index = (ulong)city_a * (ulong)M + (ulong)slot;
+            uint city_c = (uint)knn[neighbor_index];
+            uint idx_c = (uint)chain_positions[city_c];
+            uint position_gap = idx_a > idx_c ? idx_a - idx_c : idx_c - idx_a;
+            if (position_gap > 1u && position_gap < N - 1u) {
+                uint low = idx_a < idx_c ? idx_a : idx_c;
+                uint high = idx_a < idx_c ? idx_c : idx_a;
+                i = low + 1u;
+                j = high;
+                selected_knn_move = true;
+            }
+        }
+
+        if (!selected_knn_move) {
+            i = (uint)rand_int_range(&state, 0, (int)(N - 2u));
+            uint max_segment = N - 1u - i;
+            if (max_segment > N - 3u) {
+                max_segment = N - 3u;
+            }
+            uint seg_len = (uint)rand_int_range(&state, 1, (int)max_segment);
+            j = i + seg_len;
+        }
+
+        uint prev_i = i == 0u ? N - 1u : i - 1u;
+        uint next_j = j + 1u < N ? j + 1u : 0u;
+        uint city_a = (uint)cur_tour[prev_i];
+        uint city_b = (uint)cur_tour[i];
+        uint city_c = (uint)cur_tour[j];
+        uint city_d = (uint)cur_tour[next_j];
+        int old_edges = dist_euc2d(coords, city_a, city_b) +
+                        dist_euc2d(coords, city_c, city_d);
+        int new_edges = dist_euc2d(coords, city_a, city_c) +
+                        dist_euc2d(coords, city_b, city_d);
+        int delta = new_edges - old_edges;
+
+        bool accept = delta <= 0;
+        if (!accept && temp > 1e-9f) {
+            accept = rand_uniform01(&state) < exp(-(float)delta / temp);
+        }
+        if (accept) {
+            reverse_knn_segment(cur_tour, positions, N, gid, i, j);
+            cur_len += (long)delta;
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint index = 0u; index < N; ++index) {
+                    best_tour[index] = cur_tour[index];
+                }
+            }
+        }
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}

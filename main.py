@@ -893,6 +893,12 @@ class AbstractTSPSolver(ABC):
                 "run_report": str(report_path),
             },
         }
+        if "effective_M" in resolved_solver_parameters:
+            metadata["method"]["neighborhood"] = (
+                "GPU-built EUC_2D nearest-neighbor-guided 2-opt with "
+                f"knn_probability={resolved_solver_parameters['knn_probability']}; "
+                "remaining moves use random 2-opt; delta uses four edges"
+            )
         if additional_npz_arrays:
             metadata["additional_npz_arrays"] = {
                 name: list(array.shape)
@@ -944,6 +950,13 @@ class AbstractTSPSolver(ABC):
                 "Method: simulated annealing with EUC_2D distances and 2-opt reversal; "
                 "delta is computed from the four changed edges.\n"
             )
+            if "effective_M" in resolved_solver_parameters:
+                report.write(
+                    "Move selection: GPU-built kNN list with "
+                    f"M={resolved_solver_parameters['effective_M']} "
+                    f"(requested {resolved_solver_parameters['M']}); "
+                    f"knn_probability={resolved_solver_parameters['knn_probability']}.\n"
+                )
             report.write(
                 f"Initialization: {init_mode}; {K} independent chains; "
                 f"{steps_per_temp} moves per temperature.\n"
@@ -1087,6 +1100,16 @@ class TSP_solver_basic(AbstractTSPSolver):
     def _additional_kernel_buffers(self, config):
         return ()
 
+    def _prepare_additional_kernel_buffers(
+        self,
+        config,
+        coords_buf,
+        cur_tours_buf,
+        pK_buf,
+        pN_buf,
+    ):
+        return self._additional_kernel_buffers(config)
+
     def _launch_tsp_kernel(
         self,
         global_size,
@@ -1157,7 +1180,13 @@ class TSP_solver_basic(AbstractTSPSolver):
             pK_buf = self.ccb([K], np.uint32)
             pN_buf = self.ccb([N], np.uint32)
             pSteps_buf = self.ccb([config["steps_per_temp"]], np.uint32)
-            additional_kernel_buffers = self._additional_kernel_buffers(config)
+            additional_kernel_buffers = self._prepare_additional_kernel_buffers(
+                config,
+                coords_buf,
+                cur_tours_buf,
+                pK_buf,
+                pN_buf,
+            )
             buffers.extend(
                 (
                     coords_buf,
@@ -1366,6 +1395,147 @@ class TSP_solver_reheating(TSP_solver_basic):
         active_mask=None,
     ):
         return schedule_state.advance(temperature, cur_mean)
+
+
+class TSP_solver_knn(TSP_solver_reheating):
+    """Shared-temperature reheating SA with GPU-built nearest-neighbor moves."""
+
+    default_solver_parameters = {
+        **TSP_solver_reheating.default_solver_parameters,
+        "M": 32,
+        "knn_probability": 0.875,
+    }
+
+    def __init__(
+        self,
+        path: str = "kernel.cl",
+        device_index: int = 0,
+        output_dir: str | Path | None = None,
+    ) -> None:
+        super().__init__(path, device_index, output_dir)
+        self.knn_builder_kernel = cl.Kernel(self.program, "build_knn")
+        self.knn_positions_kernel = cl.Kernel(
+            self.program,
+            "initialize_knn_positions",
+        )
+
+    @property
+    def kernel_name(self) -> str:
+        return "TSP_knn"
+
+    def _create_temperature_schedule(self, config, solver_parameters):
+        requested_m = solver_parameters["M"]
+        try:
+            m = int(requested_m)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("M должен быть положительным целым числом") from error
+        if isinstance(requested_m, (bool, np.bool_)) or requested_m != m or m < 1:
+            raise ValueError("M должен быть положительным целым числом")
+
+        knn_probability = float(solver_parameters["knn_probability"])
+        if not math.isfinite(knn_probability) or not 0.0 <= knn_probability <= 1.0:
+            raise ValueError("knn_probability должен находиться в диапазоне [0, 1]")
+
+        reheating_parameters = {
+            key: value
+            for key, value in solver_parameters.items()
+            if key not in {"M", "knn_probability", "effective_M"}
+        }
+        schedule_state = super()._create_temperature_schedule(
+            config,
+            reheating_parameters,
+        )
+        solver_parameters.update(reheating_parameters)
+        solver_parameters.update(
+            {
+                "M": m,
+                "knn_probability": knn_probability,
+            }
+        )
+        return schedule_state
+
+    def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
+        if n_cities < 4:
+            raise ValueError("TSP_solver_knn требует не менее четырёх городов")
+        if n_cities > np.iinfo(np.uint16).max + 1:
+            raise ValueError("TSP_solver_knn поддерживает не более 65536 городов")
+        solver_parameters["effective_M"] = min(
+            int(solver_parameters["M"]),
+            n_cities - 1,
+        )
+        self._effective_knn_size = int(solver_parameters["effective_M"])
+        self._knn_city_count = n_cities
+        self._knn_probability = float(solver_parameters["knn_probability"])
+        return super()._solve(
+            tsp_path,
+            coords_flat,
+            n_cities,
+            config,
+            solver_parameters,
+        )
+
+    def _prepare_additional_kernel_buffers(
+        self,
+        config,
+        coords_buf,
+        cur_tours_buf,
+        pK_buf,
+        pN_buf,
+    ):
+        K = int(config["K"])
+        N = self._knn_city_count
+        M = self._effective_knn_size
+        allocated_buffers = []
+        scratch_distances_buf = None
+        try:
+            knn_buf = self.cdb(np.zeros(N * M, dtype=np.uint16), np.uint16)
+            allocated_buffers.append(knn_buf)
+            scratch_distances_buf = self.cdb(
+                np.zeros(N * M, dtype=np.int32),
+                np.int32,
+            )
+            allocated_buffers.append(scratch_distances_buf)
+            positions_buf = self.cdb(
+                np.zeros(K * N, dtype=np.uint16),
+                np.uint16,
+            )
+            allocated_buffers.append(positions_buf)
+            pM_buf = self.ccb([M], np.uint32)
+            allocated_buffers.append(pM_buf)
+            pProbability_buf = self.ccb(
+                [self._knn_probability],
+                np.float32,
+            )
+            allocated_buffers.append(pProbability_buf)
+
+            self.knn_builder_kernel(
+                self.queue,
+                (N,),
+                None,
+                coords_buf,
+                pN_buf,
+                pM_buf,
+                knn_buf,
+                scratch_distances_buf,
+            )
+            self.knn_positions_kernel(
+                self.queue,
+                (K * N,),
+                None,
+                cur_tours_buf,
+                positions_buf,
+                pK_buf,
+                pN_buf,
+            )
+            self.queue.finish()
+            scratch_distances_buf.release()
+            allocated_buffers.remove(scratch_distances_buf)
+            return knn_buf, positions_buf, pM_buf, pProbability_buf
+        except Exception:
+            self.queue.finish()
+            for buffer in allocated_buffers:
+                buffer.release()
+            raise
 
 
 class TSP_solver_reheating_random_g(TSP_solver_reheating):
@@ -1638,102 +1808,3 @@ class TSP_solver_basket(AbstractTSPSolver):
             self.queue.finish()
             for buffer in buffers:
                 buffer.release()
-
-
-# if __name__ == "__main__":
-#     solver = TSP_solver_basic(path="kernel.cl")
-#     best_tour, best_len, hist = solver(
-#         tsp_path="data/ei8246.tsp",
-#         opt_length=206_171,
-#         K=200,
-#         T0=2000.0,
-#         T_min=0.05,
-#         r=0.98,
-#         steps_per_temp=5000,
-#         init_mode="nn",
-#     )
-#     print("Final best length:", best_len)
-
-
-if __name__ == "__main__" and False:
-    solver = TSP_solver_basket(path="kernel.cl")
-    best_tour, best_len, hist = solver(
-        tsp_path="data/qa194.tsp",
-        opt_length=206_171,
-        K=200,
-        T0=2000.0,
-        T_min=0.05,
-        r=0.999,
-        steps_per_temp=5000,
-        init_mode="random",
-    )
-    print("Final best length:", best_len)
-
-
-# if __name__ == "__main__": # ---
-#     solver = TSP_solver_basic(path="kernel.cl")
-#     best_tour, best_len, hist = solver(
-#         tsp_path="data/rw1621.tsp",
-#         opt_length=26_051,
-#         K=200,
-#         T0=20.0,
-#         T_min=0.001,
-#         r=0.995,
-#         steps_per_temp=20200,
-#         init_mode="nn",
-#         # decay = 0.5
-# 
-#     )
-#     print("Final best length:", best_len)
-# 
-
-# if __name__ == "__main__":
-#     solver = TSP_solver_reheating(path="kernel.cl")
-#     best_tour, best_len, hist = solver(
-#         tsp_path="data/rw1621.tsp",
-#         opt_length=26_051,
-#         K=200,
-#         T0=60.0,
-#         T_min=0.001,
-#         r=0.991,
-#         steps_per_temp=20200,
-#         init_mode="nn",
-#         max_reheats = 30,
-#         Q_stuck = 50,
-#         Q_grow = 50,
-
-#     )
-#     print("Final best length:", best_len)
-
-
-if __name__ == "__main__":
-    solver = TSP_solver_reheating_random_g(path="kernel.cl")
-    best_tour, best_len, hist = solver(
-        tsp_path="data/rw1621.tsp",
-        opt_length=26_051,
-        K=200,
-        T0=60.0,
-        T_min=0.001,
-        r=0.991,
-        steps_per_temp=20200,
-        init_mode="nn",
-        max_reheats = 10,
-        Q_stuck = 5,
-        Q_grow = 5,
-    )
-    print("Final best length:", best_len)
-
-
-if __name__ == "__main__" and False:
-    solver = TSP_solver_basic(path="kernel.cl")
-    best_tour, best_len, hist = solver(
-        tsp_path="data/qa194.tsp",
-        opt_length=9_352,
-        K=200,
-        T0=600.0,
-        T_min=0.05,
-        r=0.99,
-        steps_per_temp=5000,
-        init_mode="nn",
-    )
-    print("Final best length:", best_len)
