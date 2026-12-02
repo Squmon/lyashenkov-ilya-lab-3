@@ -25,6 +25,22 @@ LOG_DTYPE = np.dtype(
         ("gap_percent", np.float64),
     ]
 )
+REHEAT_LOG_DTYPE = np.dtype(
+    [
+        ("temperature", np.float64),
+        ("current_length", np.float64),
+        ("best_length", np.int64),
+        ("gap_percent", np.float64),
+        ("relative_improvement", np.float64),
+        ("stuck_count", np.int32),
+        ("is_reheating", np.bool_),
+        ("reheat_triggered", np.bool_),
+        ("reheats_done", np.int32),
+        ("grow_steps_remaining", np.int32),
+        ("next_temperature", np.float64),
+        ("cycle_temperature_factor", np.float64),
+    ]
+)
 
 
 def load_tsp_instance(tsp_path: str) -> tuple[np.ndarray, np.ndarray]:
@@ -292,6 +308,94 @@ def random_tour(n: int, rng: np.random.Generator) -> np.ndarray:
     return rng.permutation(np.arange(n, dtype=np.uint16))
 
 
+def _automatic_reheat_growth_factor(r: float, q_stuck: int, q_grow: int) -> float:
+    requested_log_g = math.log(1.1) - math.log(r)
+    stable_log_g = -q_stuck * math.log(r) / q_grow
+    max_log_g = math.log(np.finfo(np.float32).max)
+    return math.exp(min(requested_log_g, stable_log_g, max_log_g))
+
+
+class _ReheatTemperatureSchedule:
+    def __init__(
+        self,
+        *,
+        r: float,
+        epsilon: float,
+        q_stuck: int,
+        q_grow: int,
+        g: float,
+        max_reheats: int,
+        cycle_temperature_factor: float,
+    ) -> None:
+        self.r = r
+        self.epsilon = epsilon
+        self.q_stuck = q_stuck
+        self.q_grow = q_grow
+        self.g = g
+        self.max_reheats = max_reheats
+        self.cycle_temperature_factor = cycle_temperature_factor
+        self.previous_cur_mean: float | None = None
+        self.stuck_count = 0
+        self.reheats_done = 0
+        self.grow_steps_remaining = 0
+
+    def advance(self, temperature: float, cur_mean: float) -> tuple[float, dict[str, object]]:
+        previous = self.previous_cur_mean
+        if previous is None:
+            relative_improvement = math.nan
+        else:
+            relative_improvement = (previous - cur_mean) / max(
+                abs(previous), np.finfo(np.float64).tiny
+            )
+
+        is_reheating = self.grow_steps_remaining > 0
+        reheat_triggered = False
+        if is_reheating:
+            self.previous_cur_mean = cur_mean
+            self.grow_steps_remaining -= 1
+            if self.grow_steps_remaining:
+                next_temperature = temperature * self.g
+            else:
+                next_temperature = temperature * self.r
+                self.stuck_count = 0
+            logged_stuck_count = 0
+        else:
+            if previous is not None:
+                if relative_improvement <= self.epsilon:
+                    self.stuck_count = min(self.stuck_count + 1, self.q_stuck)
+                else:
+                    self.stuck_count = 0
+            self.previous_cur_mean = cur_mean
+            logged_stuck_count = self.stuck_count
+
+            if (
+                self.stuck_count >= self.q_stuck
+                and self.reheats_done < self.max_reheats
+            ):
+                reheat_triggered = True
+                self.reheats_done += 1
+                self.grow_steps_remaining = self.q_grow
+                next_temperature = temperature * self.g
+                self.stuck_count = 0
+            else:
+                next_temperature = temperature * self.r
+
+        if not math.isfinite(next_temperature) or next_temperature > np.finfo(np.float32).max:
+            raise ValueError("Следующая температура не помещается в float32 для OpenCL")
+
+        details: dict[str, object] = {
+            "relative_improvement": relative_improvement,
+            "stuck_count": logged_stuck_count,
+            "is_reheating": is_reheating,
+            "reheat_triggered": reheat_triggered,
+            "reheats_done": self.reheats_done,
+            "grow_steps_remaining": self.grow_steps_remaining,
+            "next_temperature": next_temperature,
+            "cycle_temperature_factor": self.cycle_temperature_factor,
+        }
+        return next_temperature, details
+
+
 class AbstractTSPSolver(ABC):
     """Shared OpenCL lifecycle and standardized experiment persistence."""
 
@@ -429,12 +533,30 @@ class AbstractTSPSolver(ABC):
         best_length: int,
         gap_percent: float,
         enabled: bool,
+        schedule_details: dict[str, object] | None = None,
     ) -> None:
         if enabled:
-            print(
+            log_line = (
                 f"T={temperature:8.4f} | cur_mean={mean_current:10.1f} | "
                 f"best={best_length:9d} | gap={gap_percent:6.2f}%"
             )
+            if schedule_details is not None:
+                relative_improvement = schedule_details["relative_improvement"]
+                improvement_text = (
+                    "n/a"
+                    if not math.isfinite(relative_improvement)
+                    else f"{relative_improvement:.5g}"
+                )
+                log_line += (
+                    f" | rel_improve={improvement_text}"
+                    f" | stuck={schedule_details['stuck_count']}"
+                    f" | heating={schedule_details['is_reheating']}"
+                    f" | triggered={schedule_details['reheat_triggered']}"
+                    f" | reheats={schedule_details['reheats_done']}"
+                    f" | grow_left={schedule_details['grow_steps_remaining']}"
+                    f" | next_T={schedule_details['next_temperature']:.6g}"
+                )
+            print(log_line)
 
     def __call__(
         self,
@@ -507,10 +629,37 @@ class AbstractTSPSolver(ABC):
         ):
             raise RuntimeError("Солвер вернул маршрут, который не является перестановкой городов")
         actual_gap = (best_length - opt_length) / opt_length * 100.0
-        log_array = np.empty(len(history), dtype=LOG_DTYPE)
-        log_array[:] = history
-        if len(log_array) == 0:
+        log_dtype = (
+            REHEAT_LOG_DTYPE
+            if any(len(row) > 4 for row in history)
+            else LOG_DTYPE
+        )
+        log_array = np.empty(len(history), dtype=log_dtype)
+        if not len(history):
             raise RuntimeError("Солвер завершился без температурных записей")
+        for index, row in enumerate(history):
+            if len(row) not in (4, len(log_dtype.names)):
+                raise RuntimeError(f"Некорректная запись лога солвера: {row!r}")
+            if log_dtype is REHEAT_LOG_DTYPE:
+                log_array[index] = (
+                    float(row[0]),
+                    float(row[1]),
+                    int(row[2]),
+                    float(row[3]),
+                    math.nan,
+                    0,
+                    False,
+                    False,
+                    0,
+                    0,
+                    math.nan,
+                    1.0,
+                )
+            else:
+                log_array[index] = tuple(row)
+            for field, value in zip(log_dtype.names, row):
+                log_array[field][index] = value
+        returned_history = [tuple(row[:4]) for row in history]
 
         finished_at = datetime.now().astimezone()
         timestamp = started_at.strftime("%Y-%m-%d_%H-%M-%S")
@@ -544,7 +693,12 @@ class AbstractTSPSolver(ABC):
             "method": {
                 "distance": "EUC_2D, Euclidean distance rounded to the nearest integer",
                 "neighborhood": "2-opt segment reversal with a four-edge delta",
-                "temperature_schedule": "T <- r*T while T >= T_min",
+                "temperature_schedule": (
+                    "T <- r*T; after Q_stuck stagnant cur_mean steps, T <- g*T "
+                    "for Q_grow steps, at most max_reheats times"
+                    if "Q_stuck" in resolved_solver_parameters
+                    else "T <- r*T while T >= T_min"
+                ),
                 "stopping_rule": "Stop when the next temperature is below T_min",
             },
             "input_file": str(Path(tsp_path).resolve()),
@@ -614,6 +768,19 @@ class AbstractTSPSolver(ABC):
                     "Move lengths are selected from weighted baskets; accepted improvements "
                     "increase the selected weight, then weights decay each temperature.\n"
                 )
+            if "Q_stuck" in resolved_solver_parameters:
+                report.write(
+                    "Stagnation: relative cur_mean improvement <= epsilon for Q_stuck "
+                    "consecutive cooling iterations.\n"
+                )
+                report.write(
+                    f"Reheating: epsilon={resolved_solver_parameters['epsilon']}, "
+                    f"Q_stuck={resolved_solver_parameters['Q_stuck']}, "
+                    f"g={resolved_solver_parameters['g']}, "
+                    f"Q_grow={resolved_solver_parameters['Q_grow']}, "
+                    f"max_reheats={resolved_solver_parameters['max_reheats']}, "
+                    f"cycle_factor={resolved_solver_parameters['cycle_temperature_factor']}.\n"
+                )
             report.write(f"Final length: {best_length}\n")
             report.write(f"Optimal length: {opt_length:g}\n")
             report.write(f"Gap: {actual_gap:.4f}%\n\n")
@@ -628,17 +795,34 @@ class AbstractTSPSolver(ABC):
                     "Any remaining gap is consistent with the finite move budget and cooling "
                     "schedule; try more steps or slower cooling to explore further.\n\n"
                 )
-            report.write("Temperature | Mean current length | Best length | Gap (%)\n")
-            for row in log_array:
+            if log_dtype is REHEAT_LOG_DTYPE:
                 report.write(
-                    f"{row['temperature']:.6g} | {row['current_length']:.2f} | "
-                    f"{row['best_length']} | {row['gap_percent']:.4f}\n"
+                    "Temperature | Mean current length | Best length | Gap (%) | "
+                    "Relative improvement | Stuck | Heating | Triggered | Reheats | "
+                    "Grow remaining | Next temperature | Cycle factor\n"
                 )
+                for row in log_array:
+                    report.write(
+                        f"{row['temperature']:.6g} | {row['current_length']:.2f} | "
+                        f"{row['best_length']} | {row['gap_percent']:.4f} | "
+                        f"{row['relative_improvement']:.6g} | {row['stuck_count']} | "
+                        f"{row['is_reheating']} | {row['reheat_triggered']} | "
+                        f"{row['reheats_done']} | {row['grow_steps_remaining']} | "
+                        f"{row['next_temperature']:.6g} | "
+                        f"{row['cycle_temperature_factor']:.6g}\n"
+                    )
+            else:
+                report.write("Temperature | Mean current length | Best length | Gap (%)\n")
+                for row in log_array:
+                    report.write(
+                        f"{row['temperature']:.6g} | {row['current_length']:.2f} | "
+                        f"{row['best_length']} | {row['gap_percent']:.4f}\n"
+                    )
 
         if console_logging:
             print(f"Final best length: {best_length} | gap={actual_gap:.4f}%")
             print(f"Saved run: {npz_path}")
-        return best_tour.astype(np.uint16), int(best_length), history
+        return best_tour.astype(np.uint16), int(best_length), returned_history
 
 
 class TSP_solver_basic(AbstractTSPSolver):
@@ -646,9 +830,16 @@ class TSP_solver_basic(AbstractTSPSolver):
     def kernel_name(self) -> str:
         return "TSP_basic"
 
-    def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
+    def _create_temperature_schedule(self, config, solver_parameters):
         if solver_parameters:
             raise TypeError(f"Неизвестные параметры TSP_solver_basic: {sorted(solver_parameters)}")
+        return None
+
+    def _advance_temperature(self, temperature, cur_mean, schedule_state, config):
+        return temperature * config["r"], None
+
+    def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
+        schedule_state = self._create_temperature_schedule(config, solver_parameters)
 
         K = config["K"]
         N = n_cities
@@ -727,9 +918,37 @@ class TSP_solver_basic(AbstractTSPSolver):
                 best_global = int(best_lens_host.min())
                 mean_cur = float(cur_lens_host.mean())
                 gap_pct = (best_global - config["opt_length"]) / config["opt_length"] * 100.0
-                history.append((T, mean_cur, best_global, gap_pct))
-                self._log_temperature(T, mean_cur, best_global, gap_pct, config["console_logging"])
-                T *= config["r"]
+                next_temperature, schedule_details = self._advance_temperature(
+                    T,
+                    mean_cur,
+                    schedule_state,
+                    config,
+                )
+                history_entry = (T, mean_cur, best_global, gap_pct)
+                if schedule_details is not None:
+                    history_entry += tuple(
+                        schedule_details[field]
+                        for field in (
+                            "relative_improvement",
+                            "stuck_count",
+                            "is_reheating",
+                            "reheat_triggered",
+                            "reheats_done",
+                            "grow_steps_remaining",
+                            "next_temperature",
+                            "cycle_temperature_factor",
+                        )
+                    )
+                history.append(history_entry)
+                self._log_temperature(
+                    T,
+                    mean_cur,
+                    best_global,
+                    gap_pct,
+                    config["console_logging"],
+                    schedule_details,
+                )
+                T = next_temperature
 
             best_chain = int(np.argmin(best_lens_host))
             all_best_tours = np.empty(K * N, dtype=np.uint16)
@@ -742,6 +961,83 @@ class TSP_solver_basic(AbstractTSPSolver):
             self.queue.finish()
             for buffer in buffers:
                 buffer.release()
+
+
+class TSP_solver_reheating(TSP_solver_basic):
+    """Basic simulated annealing with host-side stagnation reheating."""
+
+    default_solver_parameters = {
+        "epsilon": 0.001,
+        "Q_stuck": 50,
+        "Q_grow": 3,
+        "g": None,
+        "max_reheats": 5,
+    }
+
+    def _create_temperature_schedule(self, config, solver_parameters):
+        allowed_parameters = {"epsilon", "Q_stuck", "Q_grow", "g", "max_reheats"}
+        unknown = set(solver_parameters) - allowed_parameters
+        if unknown:
+            raise TypeError(
+                f"Неизвестные параметры TSP_solver_reheating: {sorted(unknown)}"
+            )
+
+        epsilon = float(solver_parameters["epsilon"])
+        q_stuck = int(solver_parameters["Q_stuck"])
+        q_grow = int(solver_parameters["Q_grow"])
+        max_reheats = int(solver_parameters["max_reheats"])
+        if solver_parameters["Q_stuck"] != q_stuck or q_stuck < 1:
+            raise ValueError("Q_stuck должен быть положительным целым числом")
+        if solver_parameters["Q_grow"] != q_grow or q_grow < 1:
+            raise ValueError("Q_grow должен быть положительным целым числом")
+        if solver_parameters["max_reheats"] != max_reheats or max_reheats < 0:
+            raise ValueError("max_reheats должен быть неотрицательным целым числом")
+        if not math.isfinite(epsilon) or epsilon < 0:
+            raise ValueError("epsilon должен быть неотрицательным конечным числом")
+
+        requested_g = solver_parameters["g"]
+        g_is_automatic = requested_g is None
+        if g_is_automatic:
+            g = _automatic_reheat_growth_factor(
+                config["r"],
+                q_stuck,
+                q_grow,
+            )
+        else:
+            g = float(requested_g)
+        if (
+            not math.isfinite(g)
+            or g <= 1
+            or g > np.finfo(np.float32).max
+        ):
+            raise ValueError("g должен быть конечным множителем больше 1, помещающимся в float32")
+
+        log_cycle_factor = q_stuck * math.log(config["r"]) + q_grow * math.log(g)
+        if log_cycle_factor > math.log(np.finfo(np.float64).max):
+            cycle_temperature_factor = math.inf
+        else:
+            cycle_temperature_factor = math.exp(log_cycle_factor)
+
+        solver_parameters.update(
+            {
+                "g_requested": requested_g,
+                "g": g,
+                "g_mode": "automatic" if g_is_automatic else "explicit",
+                "cycle_temperature_factor": cycle_temperature_factor,
+            }
+        )
+        return _ReheatTemperatureSchedule(
+            r=config["r"],
+            epsilon=epsilon,
+            q_stuck=q_stuck,
+            q_grow=q_grow,
+            g=g,
+            max_reheats=max_reheats,
+            cycle_temperature_factor=cycle_temperature_factor,
+        )
+
+    def _advance_temperature(self, temperature, cur_mean, schedule_state, config):
+        return schedule_state.advance(temperature, cur_mean)
 
 
 class TSP_solver_basket(AbstractTSPSolver):
@@ -916,18 +1212,37 @@ if __name__ == "__main__" and False:
     print("Final best length:", best_len)
 
 
+# if __name__ == "__main__": # ---
+#     solver = TSP_solver_basic(path="kernel.cl")
+#     best_tour, best_len, hist = solver(
+#         tsp_path="data/rw1621.tsp",
+#         opt_length=26_051,
+#         K=200,
+#         T0=20.0,
+#         T_min=0.001,
+#         r=0.995,
+#         steps_per_temp=20200,
+#         init_mode="nn",
+#         # decay = 0.5
+# 
+#     )
+#     print("Final best length:", best_len)
+# 
+
 if __name__ == "__main__":
-    solver = TSP_solver_basic(path="kernel.cl")
+    solver = TSP_solver_reheating(path="kernel.cl")
     best_tour, best_len, hist = solver(
         tsp_path="data/rw1621.tsp",
         opt_length=26_051,
         K=200,
-        T0=20.0,
+        T0=60.0,
         T_min=0.001,
-        r=0.995,
+        r=0.991,
         steps_per_temp=20200,
         init_mode="nn",
-        # decay = 0.5
+        max_reheats = 30,
+        Q_stuck = 50,
+        Q_grow = 50,
 
     )
     print("Final best length:", best_len)
