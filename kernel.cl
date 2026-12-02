@@ -52,13 +52,17 @@ __kernel void TSP_basic(global const float* coords,   // 2 * N: [x0, y0, x1, y1,
                         global ushort* best_tours,   // K * N
                         global long* cur_lens,       // K
                         global long* best_lens,      // K
+                        global const uint* K_buf,    // scalar buffer
+                        global const uint* N_buf,    // scalar buffer
                         global uint* rng_states,     // K
-                        const uint K,
-                        const uint N,
-                        const float temp,
-                        const uint steps
+                        global const float* temp_buf, // scalar buffer
+                        global const uint* steps_buf // scalar buffer
 ) {
     uint gid = (uint)get_global_id(0);
+    uint K = K_buf[0];
+    uint N = N_buf[0];
+    float temp = temp_buf[0];
+    uint steps = steps_buf[0];
     if (gid >= K || N < 4u) {
         return;
     }

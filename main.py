@@ -175,6 +175,7 @@ class TSP_solver_basic:
             cl.enqueue_copy(self.queue, cur_lens_host, cur_lens_buf)
             cl.enqueue_copy(self.queue, best_lens_host, best_lens_buf)
             self.queue.finish()
+            pT_buf.release()
 
             best_global = int(best_lens_host.min())
             mean_cur = float(cur_lens_host.mean())
