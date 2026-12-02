@@ -1,8 +1,14 @@
+import hashlib
 import math
+import tempfile
+import zipfile
+from pathlib import Path
+
 import numpy as np
 import pyopencl as cl
 
 mf = cl.mem_flags
+NN_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 
 
 def load_tsp_coords(tsp_path: str) -> np.ndarray:
@@ -34,31 +40,223 @@ def load_tsp_coords(tsp_path: str) -> np.ndarray:
     return np.asarray(coords, dtype=np.float32).reshape(-1)
 
 
+class _SpatialGrid:
+    def __init__(self, coords_flat: np.ndarray) -> None:
+        if len(coords_flat) % 2:
+            raise ValueError("Координаты должны содержать пары x, y")
+
+        self.xs = coords_flat[0::2]
+        self.ys = coords_flat[1::2]
+        self.n = len(self.xs)
+        if self.n == 0 or not np.isfinite(coords_flat).all():
+            raise ValueError("Координаты должны быть непустыми и конечными")
+
+        self.min_x = float(np.min(self.xs))
+        self.max_x = float(np.max(self.xs))
+        self.min_y = float(np.min(self.ys))
+        self.max_y = float(np.max(self.ys))
+        coordinate_scale = max(abs(self.min_x), abs(self.max_x), abs(self.min_y), abs(self.max_y), 1.0)
+        self.bound_tolerance = 8.0 * math.ulp(coordinate_scale)
+        span_x = self.max_x - self.min_x
+        span_y = self.max_y - self.min_y
+
+        if span_x == 0.0 and span_y == 0.0:
+            self.nx = self.ny = 1
+        elif span_x == 0.0:
+            self.nx, self.ny = 1, self.n
+        elif span_y == 0.0:
+            self.nx, self.ny = self.n, 1
+        elif span_x >= span_y:
+            self.nx = min(self.n, max(1, math.ceil(math.sqrt(self.n) * math.sqrt(span_x / span_y))))
+            self.ny = min(self.n, max(1, math.ceil(self.n / self.nx)))
+        else:
+            self.ny = min(self.n, max(1, math.ceil(math.sqrt(self.n) * math.sqrt(span_y / span_x))))
+            self.nx = min(self.n, max(1, math.ceil(self.n / self.ny)))
+
+        self.cell_width = span_x / self.nx if span_x else 0.0
+        self.cell_height = span_y / self.ny if span_y else 0.0
+        self.cells: dict[tuple[int, int], list[int]] = {}
+        self.city_cells: list[tuple[int, int]] = []
+
+        for city in range(self.n):
+            cell = self._cell_for(float(self.xs[city]), float(self.ys[city]))
+            self.city_cells.append(cell)
+            self.cells.setdefault(cell, []).append(city)
+
+    def _cell_for(self, x: float, y: float) -> tuple[int, int]:
+        ix = min(self.nx - 1, int((x - self.min_x) / self.cell_width)) if self.cell_width else 0
+        iy = min(self.ny - 1, int((y - self.min_y) / self.cell_height)) if self.cell_height else 0
+        return ix, iy
+
+    def _ring_cells(self, cx: int, cy: int, radius: int):
+        x_low = max(0, cx - radius)
+        x_high = min(self.nx - 1, cx + radius)
+        y_low = max(0, cy - radius)
+        y_high = min(self.ny - 1, cy + radius)
+
+        if radius == 0:
+            yield cx, cy
+            return
+
+        prev_x_low = max(0, cx - radius + 1)
+        prev_x_high = min(self.nx - 1, cx + radius - 1)
+        prev_y_low = max(0, cy - radius + 1)
+        prev_y_high = min(self.ny - 1, cy + radius - 1)
+
+        if y_low < prev_y_low:
+            for ix in range(x_low, x_high + 1):
+                yield ix, y_low
+        if y_high > prev_y_high:
+            for ix in range(x_low, x_high + 1):
+                yield ix, y_high
+        if x_low < prev_x_low:
+            for iy in range(max(y_low, prev_y_low), min(y_high, prev_y_high) + 1):
+                yield x_low, iy
+        if x_high > prev_x_high:
+            for iy in range(max(y_low, prev_y_low), min(y_high, prev_y_high) + 1):
+                yield x_high, iy
+
+    def _unsearched_lower_bound(
+        self,
+        x: float,
+        y: float,
+        x_low: int,
+        x_high: int,
+        y_low: int,
+        y_high: int,
+    ) -> float:
+        bounds = []
+        if x_low > 0:
+            bounds.append(x - (self.min_x + x_low * self.cell_width))
+        if x_high < self.nx - 1:
+            bounds.append(self.min_x + (x_high + 1) * self.cell_width - x)
+        if y_low > 0:
+            bounds.append(y - (self.min_y + y_low * self.cell_height))
+        if y_high < self.ny - 1:
+            bounds.append(self.min_y + (y_high + 1) * self.cell_height - y)
+        return min(bounds, default=math.inf)
+
+    def _nearest_unvisited(
+        self,
+        curr: int,
+        visited: np.ndarray,
+        remaining: dict[tuple[int, int], int],
+    ) -> int:
+        cx, cy = self.city_cells[curr]
+        x = float(self.xs[curr])
+        y = float(self.ys[curr])
+        best_city = -1
+        best_distance = math.inf
+
+        for radius in range(max(self.nx, self.ny)):
+            for cell_x, cell_y in self._ring_cells(cx, cy, radius):
+                cell = (cell_x, cell_y)
+                if remaining.get(cell, 0) == 0:
+                    continue
+                for city in self.cells[cell]:
+                    if visited[city]:
+                        continue
+                    dx = float(self.xs[city]) - x
+                    dy = float(self.ys[city]) - y
+                    distance = int(math.hypot(dx, dy) + 0.5)
+                    if distance < best_distance or (distance == best_distance and city < best_city):
+                        best_city = city
+                        best_distance = distance
+
+            if best_city >= 0:
+                x_low = max(0, cx - radius)
+                x_high = min(self.nx - 1, cx + radius)
+                y_low = max(0, cy - radius)
+                y_high = min(self.ny - 1, cy + radius)
+                lower_bound = self._unsearched_lower_bound(x, y, x_low, x_high, y_low, y_high)
+                if lower_bound > best_distance + 0.5 + self.bound_tolerance:
+                    return best_city
+
+        if best_city < 0:
+            raise RuntimeError("Не найден непосещенный город в пространственной сетке")
+        return best_city
+
+    def tour(self, start_city: int = 0) -> np.ndarray:
+        visited = np.zeros(self.n, dtype=bool)
+        remaining = {cell: len(cities) for cell, cities in self.cells.items()}
+        tour = np.empty(self.n, dtype=np.uint16)
+
+        curr = start_city % self.n
+        visited[curr] = True
+        remaining[self.city_cells[curr]] -= 1
+        tour[0] = curr
+
+        for step in range(1, self.n):
+            curr = self._nearest_unvisited(curr, visited, remaining)
+            visited[curr] = True
+            remaining[self.city_cells[curr]] -= 1
+            tour[step] = curr
+
+        return tour
+
+
 def nearest_neighbor_tour(coords_flat: np.ndarray, start_city: int = 0) -> np.ndarray:
-    """Строит начальный маршрут жадным алгоритмом ближайшего соседа (округление EUC_2D)."""
-    n = len(coords_flat) // 2
-    xs = coords_flat[0::2]
-    ys = coords_flat[1::2]
+    """Строит точный жадный маршрут ближайшего соседа через пространственную сетку."""
+    return _SpatialGrid(coords_flat).tour(start_city)
 
-    visited = np.zeros(n, dtype=bool)
-    tour = np.empty(n, dtype=np.uint16)
 
-    curr = start_city % n
-    visited[curr] = True
-    tour[0] = curr
+def _read_nn_cache(cache_path: Path, source_hash: str, n: int) -> dict[int, np.ndarray]:
+    if not cache_path.exists():
+        return {}
 
-    for step in range(1, n):
-        dx = xs - xs[curr]
-        dy = ys - ys[curr]
-        dists = (np.sqrt(dx * dx + dy * dy) + 0.5).astype(np.int64)
-        dists[visited] = np.iinfo(np.int64).max
+    try:
+        with np.load(cache_path, allow_pickle=False) as cache:
+            if int(cache["version"]) != 1 or str(cache["source_hash"]) != source_hash:
+                return {}
+            starts = np.asarray(cache["starts"], dtype=np.int64)
+            tours = np.asarray(cache["tours"], dtype=np.uint16)
+    except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile) as exc:
+        raise RuntimeError(f"Не удалось прочитать кэш NN {cache_path}") from exc
 
-        nxt = int(np.argmin(dists))
-        visited[nxt] = True
-        tour[step] = nxt
-        curr = nxt
+    if tours.ndim != 2 or tours.shape[1] != n or len(starts) != len(tours):
+        raise RuntimeError(f"Некорректная структура кэша NN {cache_path}")
 
-    return tour
+    expected = np.arange(n, dtype=np.uint16)
+    cached = {}
+    for start, tour in zip(starts, tours):
+        start = int(start)
+        if (
+            start < 0
+            or start >= n
+            or start in cached
+            or int(tour[0]) != start
+            or not np.array_equal(np.sort(tour), expected)
+        ):
+            raise RuntimeError(f"Некорректный маршрут в кэше NN {cache_path}")
+        cached[start] = tour.copy()
+    return cached
+
+
+def _write_nn_cache(cache_path: Path, source_hash: str, tours_by_start: dict[int, np.ndarray]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    starts = np.asarray(sorted(tours_by_start), dtype=np.uint32)
+    tours = np.stack([tours_by_start[int(start)] for start in starts])
+    temp_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=cache_path.parent,
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            np.savez(
+                temp_file,
+                version=np.asarray(1, dtype=np.uint8),
+                source_hash=np.asarray(source_hash),
+                starts=starts,
+                tours=tours,
+            )
+        temp_path.replace(cache_path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
 
 
 def random_tour(n: int, rng: np.random.Generator) -> np.ndarray:
@@ -97,13 +295,33 @@ class TSP_solver_basic:
         arr = np.asarray(array, dtype=dtype) if dtype is not None else np.asarray(array)
         return cl.Buffer(self.ctx, mf.COPY_HOST_PTR | mf.READ_WRITE, hostbuf=arr)
 
-    def _init_tours(self, coords_flat: np.ndarray, K: int, N: int, init_mode: str = "nn", seed: int = 42) -> np.ndarray:
+    def _init_tours(
+        self,
+        coords_flat: np.ndarray,
+        K: int,
+        N: int,
+        tsp_path: str,
+        init_mode: str = "nn",
+        seed: int = 42,
+    ) -> np.ndarray:
         rng = np.random.default_rng(seed)
         tours = np.empty((K, N), dtype=np.uint16)
 
         if init_mode == "nn":
+            source_hash = hashlib.sha256(Path(tsp_path).read_bytes()).hexdigest()
+            cache_path = NN_CACHE_DIR / Path(tsp_path).name
+            tours_by_start = _read_nn_cache(cache_path, source_hash, N)
+            starts = list(dict.fromkeys(k % N for k in range(K)))
+            missing_starts = [start for start in starts if start not in tours_by_start]
+
+            if missing_starts:
+                spatial_grid = _SpatialGrid(coords_flat)
+                for start in missing_starts:
+                    tours_by_start[start] = spatial_grid.tour(start)
+                _write_nn_cache(cache_path, source_hash, tours_by_start)
+
             for k in range(K):
-                tours[k] = nearest_neighbor_tour(coords_flat, start_city=k % N)
+                tours[k] = tours_by_start[k % N]
         elif init_mode == "random":
             for k in range(K):
                 tours[k] = random_tour(N, rng)
@@ -129,7 +347,14 @@ class TSP_solver_basic:
         N = len(coords_flat) // 2
 
         rng = np.random.default_rng(seed)
-        init_tours_flat = self._init_tours(coords_flat, K, N, init_mode=init_mode, seed=seed)
+        init_tours_flat = self._init_tours(
+            coords_flat,
+            K,
+            N,
+            tsp_path=tsp_path,
+            init_mode=init_mode,
+            seed=seed,
+        )
         rng_states_host = rng.integers(1, np.iinfo(np.uint32).max, size=K, dtype=np.uint32)
 
         cur_lens_host = np.full(K, -1, dtype=np.int64)
@@ -214,15 +439,14 @@ class TSP_solver_basic:
 
 if __name__ == "__main__":
     solver = TSP_solver_basic(path="kernel.cl")
-    # Пример на Western Sahara (wi29.tsp, оптимум 27603)
     best_tour, best_len, hist = solver(
-        tsp_path="data/wi29.tsp",
-        opt_length=27603,
-        K=32,
-        T0=50.0,
+        tsp_path="data/ei8246.tsp",
+        opt_length=206_171,
+        K=200,
+        T0=2000.0,
         T_min=0.05,
-        r=0.95,
-        steps_per_temp=500,
+        r=0.98,
+        steps_per_temp=5000,
         init_mode="nn",
     )
     print("Final best length:", best_len)
