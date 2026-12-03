@@ -1,8 +1,9 @@
 # Program code
 
-*main.py*
+## main.py
+
 ```python
-from main import TSP_solver_knn
+from solvers import *
 
 
 solver = TSP_solver_knn(path="kernel.cl")
@@ -15,20 +16,19 @@ best_tour, best_len, hist = solver(
     r=0.991,
     steps_per_temp=2300,
     init_mode="nn",
-    max_reheats=80,
-    Q_stuck=100,
-    Q_grow=120,
-    M=32,
-    knn_probability=0.99,
-    epsilon=0.001,
-    g=None,
+    max_reheats = 40,
+    Q_stuck = 60,
+    Q_grow = 70,
+    M = 32,
+    knn_probability = 0.99,
+    epsilon = 0.00001
 )
 print("Final best length:", best_len)
 ```
 
-
-*main.py*
+## solvers.py
 ```python
+
 import hashlib
 import json
 import math
@@ -83,7 +83,7 @@ RANDOM_REHEAT_LOG_DTYPE = np.dtype(
 
 
 def load_tsp_instance(tsp_path: str) -> tuple[np.ndarray, np.ndarray]:
-    """Читает идентификаторы городов и координаты из файла TSPLIB / Waterloo."""
+    """Read city identifiers and coordinates from a TSPLIB / Waterloo file."""
     coords = []
     city_ids = []
     in_coords = False
@@ -108,31 +108,31 @@ def load_tsp_instance(tsp_path: str) -> tuple[np.ndarray, np.ndarray]:
                     coords.append((x, y))
 
     if not coords:
-        raise ValueError(f"Не удалось прочитать координаты из {tsp_path}")
+        raise ValueError(f"Could not read coordinates from {tsp_path}")
     if len(set(city_ids)) != len(city_ids):
-        raise ValueError(f"Идентификаторы городов должны быть уникальны: {tsp_path}")
+        raise ValueError(f"City identifiers must be unique: {tsp_path}")
 
     coords_flat = np.asarray(coords, dtype=np.float32).reshape(-1)
     if not np.isfinite(coords_flat).all():
-        raise ValueError(f"Координаты должны быть конечными числами: {tsp_path}")
+        raise ValueError(f"Coordinates must be finite numbers: {tsp_path}")
     return coords_flat, np.asarray(city_ids, dtype=np.int64)
 
 
 def load_tsp_coords(tsp_path: str) -> np.ndarray:
-    """Читает координаты (x, y) из файла формата TSPLIB / Waterloo (.tsp) -> float32[2*N]."""
+    """Read (x, y) coordinates from a TSPLIB / Waterloo .tsp file -> float32[2*N]."""
     return load_tsp_instance(tsp_path)[0]
 
 
 class _SpatialGrid:
     def __init__(self, coords_flat: np.ndarray) -> None:
         if len(coords_flat) % 2:
-            raise ValueError("Координаты должны содержать пары x, y")
+            raise ValueError("Coordinates must contain x, y pairs")
 
         self.xs = coords_flat[0::2]
         self.ys = coords_flat[1::2]
         self.n = len(self.xs)
         if self.n == 0 or not np.isfinite(coords_flat).all():
-            raise ValueError("Координаты должны быть непустыми и конечными")
+            raise ValueError("Coordinates must be nonempty and finite")
 
         self.min_x = float(np.min(self.xs))
         self.max_x = float(np.max(self.xs))
@@ -256,7 +256,7 @@ class _SpatialGrid:
                     return best_city
 
         if best_city < 0:
-            raise RuntimeError("Не найден непосещенный город в пространственной сетке")
+            raise RuntimeError("No unvisited city was found in the spatial grid")
         return best_city
 
     def tour(self, start_city: int = 0) -> np.ndarray:
@@ -279,7 +279,7 @@ class _SpatialGrid:
 
 
 def nearest_neighbor_tour(coords_flat: np.ndarray, start_city: int = 0) -> np.ndarray:
-    """Строит точный жадный маршрут ближайшего соседа через пространственную сетку."""
+    """Build an exact greedy nearest-neighbor tour using the spatial grid."""
     return _SpatialGrid(coords_flat).tour(start_city)
 
 
@@ -294,10 +294,10 @@ def _read_nn_cache(cache_path: Path, source_hash: str, n: int) -> dict[int, np.n
             starts = np.asarray(cache["starts"], dtype=np.int64)
             tours = np.asarray(cache["tours"], dtype=np.uint16)
     except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile) as exc:
-        raise RuntimeError(f"Не удалось прочитать кэш NN {cache_path}") from exc
+        raise RuntimeError(f"Could not read the NN cache {cache_path}") from exc
 
     if tours.ndim != 2 or tours.shape[1] != n or len(starts) != len(tours):
-        raise RuntimeError(f"Некорректная структура кэша NN {cache_path}")
+        raise RuntimeError(f"Invalid NN cache structure: {cache_path}")
 
     expected = np.arange(n, dtype=np.uint16)
     cached = {}
@@ -310,7 +310,7 @@ def _read_nn_cache(cache_path: Path, source_hash: str, n: int) -> dict[int, np.n
             or int(tour[0]) != start
             or not np.array_equal(np.sort(tour), expected)
         ):
-            raise RuntimeError(f"Некорректный маршрут в кэше NN {cache_path}")
+            raise RuntimeError(f"Invalid route in the NN cache: {cache_path}")
         cached[start] = tour.copy()
     return cached
 
@@ -343,7 +343,7 @@ def _write_nn_cache(cache_path: Path, source_hash: str, tours_by_start: dict[int
 
 
 def random_tour(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Строит случайный допустимый маршрут (перестановку городов 0..n-1)."""
+    """Build a random valid route, i.e. a permutation of cities 0..n-1."""
     return rng.permutation(np.arange(n, dtype=np.uint16))
 
 
@@ -422,7 +422,7 @@ class _ReheatTemperatureSchedule:
         if not math.isfinite(next_temperature) or next_temperature > float(
             np.finfo(np.float32).max
         ):
-            raise ValueError("Следующая температура не помещается в float32 для OpenCL")
+            raise ValueError("The next temperature does not fit into an OpenCL float32")
 
         details: dict[str, object] = {
             "relative_improvement": relative_improvement,
@@ -477,7 +477,7 @@ class _PerChainReheatTemperatureSchedule:
         temperatures = np.asarray(temperatures, dtype=np.float64)
         active_mask = np.asarray(active_mask, dtype=bool)
         if not active_mask.any():
-            raise ValueError("Для обновления температуры нужна хотя бы одна активная цепочка")
+            raise ValueError("At least one active chain is required to update temperature")
 
         membership_changed = (
             self.previous_active_mask is not None
@@ -542,7 +542,7 @@ class _PerChainReheatTemperatureSchedule:
                 next_temperatures[active_mask] > float(np.finfo(np.float32).max)
             )
         ):
-            raise ValueError("Следующая температура не помещается в float32 для OpenCL")
+            raise ValueError("The next temperature does not fit into an OpenCL float32")
 
         self.previous_cur_mean = cur_mean
         self.previous_active_mask = active_mask.copy()
@@ -576,13 +576,13 @@ class AbstractTSPSolver(ABC):
     ) -> None:
         platforms = cl.get_platforms()
         if not platforms:
-            raise RuntimeError("Не найдено ни одной платформы OpenCL")
+            raise RuntimeError("No OpenCL platform was found")
 
         devices = []
         for platform_info in platforms:
             devices.extend(platform_info.get_devices())
         if not devices:
-            raise RuntimeError("Не найдено ни одного устройства OpenCL")
+            raise RuntimeError("No OpenCL device was found")
 
         self.device = devices[min(device_index, len(devices) - 1)]
         self.ctx = cl.Context([self.device])
@@ -656,7 +656,7 @@ class AbstractTSPSolver(ABC):
             for k in range(K):
                 tours[k] = random_tour(N, rng)
         else:
-            raise ValueError(f"Неизвестный режим инициализации: {init_mode}")
+            raise ValueError(f"Unknown initialization mode: {init_mode}")
         return tours.reshape(-1)
 
     def _additional_npz_arrays(self) -> dict[str, np.ndarray]:
@@ -684,7 +684,7 @@ class AbstractTSPSolver(ABC):
             else:
                 text_solutions = list(solution_path.rglob("*_solution.txt"))
                 if not text_solutions:
-                    raise FileNotFoundError(f"В директории нет решений: {solution_path}")
+                    raise FileNotFoundError(f"No solutions found in directory: {solution_path}")
                 solution_path = max(
                     text_solutions,
                     key=lambda candidate: candidate.stat().st_mtime_ns,
@@ -692,7 +692,7 @@ class AbstractTSPSolver(ABC):
         if solution_path.suffix.lower() == ".npz":
             with np.load(solution_path, allow_pickle=False) as archive:
                 if "solution" not in archive:
-                    raise ValueError(f"В архиве нет массива solution: {solution_path}")
+                    raise ValueError(f"The archive contains no solution array: {solution_path}")
                 return np.asarray(archive["solution"], dtype=np.int64).reshape(-1)
         return np.loadtxt(solution_path, dtype=np.int64, comments="#", ndmin=1).reshape(-1)
 
@@ -750,26 +750,26 @@ class AbstractTSPSolver(ABC):
         **solver_parameters,
     ):
         if not isinstance(console_logging, bool):
-            raise TypeError("console_logging должен иметь тип bool")
+            raise TypeError("console_logging must be a bool")
         coords_flat, city_ids = load_tsp_instance(tsp_path)
         N = len(city_ids)
         if N < 4:
-            raise ValueError("Для 2-opt требуется не менее четырех городов")
+            raise ValueError("At least four cities are required for 2-opt")
         if N > np.iinfo(np.uint16).max + 1:
-            raise ValueError("OpenCL uint16-маршрут поддерживает не более 65536 городов")
+            raise ValueError("An OpenCL uint16 route supports at most 65536 cities")
         if K < 1 or steps_per_temp < 1:
-            raise ValueError("K и steps_per_temp должны быть положительными")
+            raise ValueError("K and steps_per_temp must be positive")
         if not math.isfinite(opt_length) or opt_length <= 0:
-            raise ValueError("opt_length должен быть положительным конечным числом")
+            raise ValueError("opt_length must be a positive finite number")
         if not all(math.isfinite(value) for value in (T0, T_min, r)):
-            raise ValueError("Параметры температуры должны быть конечными числами")
+            raise ValueError("Temperature parameters must be finite numbers")
         if T0 < T_min or T_min <= 0 or not 0 < r < 1:
-            raise ValueError("Требуются T0 >= T_min > 0 и 0 < r < 1")
+            raise ValueError("Require T0 >= T_min > 0 and 0 < r < 1")
         if local_size is not None and (
             local_size < 1 or local_size > self.device.max_work_group_size
         ):
             raise ValueError(
-                f"local_size должен быть от 1 до {self.device.max_work_group_size}"
+                f"local_size must be between 1 and {self.device.max_work_group_size}"
             )
 
         config: dict[str, object] = {
@@ -804,7 +804,7 @@ class AbstractTSPSolver(ABC):
         if best_tour.size != N or not np.array_equal(
             np.sort(best_tour), np.arange(N, dtype=np.int64)
         ):
-            raise RuntimeError("Солвер вернул маршрут, который не является перестановкой городов")
+            raise RuntimeError("The solver returned a route that is not a permutation of cities")
         actual_gap = (best_length - opt_length) / opt_length * 100.0
         if any(len(row) > len(REHEAT_LOG_DTYPE.names) for row in history):
             log_dtype = RANDOM_REHEAT_LOG_DTYPE
@@ -814,10 +814,10 @@ class AbstractTSPSolver(ABC):
             log_dtype = LOG_DTYPE
         log_array = np.empty(len(history), dtype=log_dtype)
         if not len(history):
-            raise RuntimeError("Солвер завершился без температурных записей")
+            raise RuntimeError("The solver finished without temperature records")
         for index, row in enumerate(history):
             if len(row) not in (4, len(log_dtype.names)):
-                raise RuntimeError(f"Некорректная запись лога солвера: {row!r}")
+                raise RuntimeError(f"Invalid solver log record: {row!r}")
             if log_dtype in (REHEAT_LOG_DTYPE, RANDOM_REHEAT_LOG_DTYPE):
                 default_reheat_row = (
                     float(row[0]),
@@ -1099,7 +1099,7 @@ class TSP_solver_basic(AbstractTSPSolver):
 
     def _create_temperature_schedule(self, config, solver_parameters):
         if solver_parameters:
-            raise TypeError(f"Неизвестные параметры TSP_solver_basic: {sorted(solver_parameters)}")
+            raise TypeError(f"Unknown TSP_solver_basic parameters: {sorted(solver_parameters)}")
         return None
 
     def _advance_temperature(
@@ -1360,7 +1360,7 @@ class TSP_solver_reheating(TSP_solver_basic):
         unknown = set(solver_parameters) - allowed_parameters
         if unknown:
             raise TypeError(
-                f"Неизвестные параметры TSP_solver_reheating: {sorted(unknown)}"
+                f"Unknown TSP_solver_reheating parameters: {sorted(unknown)}"
             )
 
         epsilon = float(solver_parameters["epsilon"])
@@ -1368,13 +1368,13 @@ class TSP_solver_reheating(TSP_solver_basic):
         q_grow = int(solver_parameters["Q_grow"])
         max_reheats = int(solver_parameters["max_reheats"])
         if solver_parameters["Q_stuck"] != q_stuck or q_stuck < 1:
-            raise ValueError("Q_stuck должен быть положительным целым числом")
+            raise ValueError("Q_stuck must be a positive integer")
         if solver_parameters["Q_grow"] != q_grow or q_grow < 1:
-            raise ValueError("Q_grow должен быть положительным целым числом")
+            raise ValueError("Q_grow must be a positive integer")
         if solver_parameters["max_reheats"] != max_reheats or max_reheats < 0:
-            raise ValueError("max_reheats должен быть неотрицательным целым числом")
+            raise ValueError("max_reheats must be a non-negative integer")
         if not math.isfinite(epsilon) or epsilon < 0:
-            raise ValueError("epsilon должен быть неотрицательным конечным числом")
+            raise ValueError("epsilon must be a non-negative finite number")
 
         requested_g = solver_parameters["g"]
         g_is_automatic = requested_g is None
@@ -1391,7 +1391,7 @@ class TSP_solver_reheating(TSP_solver_basic):
             or g <= 1
             or g > float(np.finfo(np.float32).max)
         ):
-            raise ValueError("g должен быть конечным множителем больше 1, помещающимся в float32")
+            raise ValueError("g must be a finite multiplier greater than 1 that fits in float32")
 
         log_cycle_factor = q_stuck * math.log(config["r"]) + q_grow * math.log(g)
         if log_cycle_factor > math.log(np.finfo(np.float64).max):
@@ -1459,13 +1459,13 @@ class TSP_solver_knn(TSP_solver_reheating):
         try:
             m = int(requested_m)
         except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError("M должен быть положительным целым числом") from error
+            raise ValueError("M must be a positive integer") from error
         if isinstance(requested_m, (bool, np.bool_)) or requested_m != m or m < 1:
-            raise ValueError("M должен быть положительным целым числом")
+            raise ValueError("M must be a positive integer")
 
         knn_probability = float(solver_parameters["knn_probability"])
         if not math.isfinite(knn_probability) or not 0.0 <= knn_probability <= 1.0:
-            raise ValueError("knn_probability должен находиться в диапазоне [0, 1]")
+            raise ValueError("knn_probability must be in the range [0, 1]")
 
         reheating_parameters = {
             key: value
@@ -1487,9 +1487,9 @@ class TSP_solver_knn(TSP_solver_reheating):
 
     def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
         if n_cities < 4:
-            raise ValueError("TSP_solver_knn требует не менее четырёх городов")
+            raise ValueError("TSP_solver_knn requires at least four cities")
         if n_cities > np.iinfo(np.uint16).max + 1:
-            raise ValueError("TSP_solver_knn поддерживает не более 65536 городов")
+            raise ValueError("TSP_solver_knn supports at most 65536 cities")
         solver_parameters["effective_M"] = min(
             int(solver_parameters["M"]),
             n_cities - 1,
@@ -1584,10 +1584,10 @@ class TSP_solver_reheating_random_g(TSP_solver_reheating):
     def _create_temperature_schedule(self, config, solver_parameters):
         range_multiplier = float(solver_parameters["g_range_multiplier"])
         if not math.isfinite(range_multiplier) or range_multiplier <= 1:
-            raise ValueError("g_range_multiplier должен быть конечным числом больше 1")
+            raise ValueError("g_range_multiplier must be a finite number greater than 1")
         float32_max = float(np.finfo(np.float32).max)
         if config["T0"] > float32_max or config["T_min"] > float32_max:
-            raise ValueError("T0 и T_min должны помещаться в float32 для OpenCL")
+            raise ValueError("T0 and T_min must fit in float32 for OpenCL")
 
         base_parameters = {
             key: value
@@ -1603,7 +1603,7 @@ class TSP_solver_reheating_random_g(TSP_solver_reheating):
         g_min = float(solver_parameters["g"])
         g_max = g_min * range_multiplier
         if not math.isfinite(g_max) or g_max > float32_max:
-            raise ValueError("Верхняя граница g не помещается в float32 для OpenCL")
+            raise ValueError("The upper g bound does not fit in float32 for OpenCL")
 
         q_stuck = int(solver_parameters["Q_stuck"])
         q_grow = int(solver_parameters["Q_grow"])
@@ -1724,7 +1724,7 @@ class TSP_solver_basket(AbstractTSPSolver):
         }
         unknown = set(solver_parameters) - allowed_parameters
         if unknown:
-            raise TypeError(f"Неизвестные параметры TSP_solver_basket: {sorted(unknown)}")
+            raise TypeError(f"Unknown TSP_solver_basket parameters: {sorted(unknown)}")
 
         K = config["K"]
         N = n_cities
@@ -1734,22 +1734,22 @@ class TSP_solver_basket(AbstractTSPSolver):
         decay = float(solver_parameters["decay"])
         minimum_weight = float(solver_parameters["minimum_weight"])
         if basket_count != solver_parameters["B"]:
-            raise ValueError("B должен быть целым числом")
+            raise ValueError("B must be an integer")
         if not 1 <= basket_count <= N - 2:
-            raise ValueError(f"B должно быть от 1 до N-2 ({N - 2})")
+            raise ValueError(f"B must be between 1 and N-2 ({N - 2})")
         if not math.isfinite(initial_weight) or initial_weight <= 0:
-            raise ValueError("initial_weight должен быть положительным конечным числом")
+            raise ValueError("initial_weight must be a positive finite number")
         if not math.isfinite(improvement_bonus) or improvement_bonus < 0:
-            raise ValueError("improvement_bonus должен быть неотрицательным конечным числом")
+            raise ValueError("improvement_bonus must be a non-negative finite number")
         if not math.isfinite(decay) or not 0 < decay <= 1:
-            raise ValueError("decay должен быть в диапазоне (0, 1]")
+            raise ValueError("decay must be in the range (0, 1]")
         if not math.isfinite(minimum_weight) or minimum_weight < 0:
-            raise ValueError("minimum_weight должен быть неотрицательным конечным числом")
+            raise ValueError("minimum_weight must be a non-negative finite number")
         if minimum_weight > initial_weight:
-            raise ValueError("minimum_weight не должен превышать initial_weight")
+            raise ValueError("minimum_weight must not exceed initial_weight")
         float32_max = np.finfo(np.float32).max
         if max(initial_weight, improvement_bonus, minimum_weight) > float32_max:
-            raise ValueError("Весовые параметры должны помещаться в float32")
+            raise ValueError("Weight parameters must fit in float32")
 
         init_tours_flat = self._init_tours(
             coords_flat,
@@ -1839,9 +1839,10 @@ class TSP_solver_basket(AbstractTSPSolver):
             self.queue.finish()
             for buffer in buffers:
                 buffer.release()
+
 ```
 
-*plotting.py*
+## plotting.py
 ```python
 from pathlib import Path
 
@@ -1884,6 +1885,606 @@ def plot_tour(coords_flat, tour, output_path: str | Path) -> None:
     fig.savefig(output_path, dpi=160)
     plt.close(fig)
 ```
+
+## kernel.cl
+```opencl
+
+inline uint xorshift32(uint* state) {
+    uint x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+inline int rand_int_range(uint* state, int lo, int hi) {
+    uint span = (uint)(hi - lo) + 1u;
+    uint r = xorshift32(state);
+    uint offset = (uint)(((ulong)r * (ulong)span) >> 32);
+    return lo + (int)offset;
+}
+
+inline float rand_uniform01(uint* state) {
+    uint r = xorshift32(state);
+    return (float)(r >> 8) * (1.0f / 16777216.0f);
+}
+
+inline int dist_euc2d(global const float* coords, uint idx_a, uint idx_b) {
+    float dx = coords[2u * idx_a] - coords[2u * idx_b];
+    float dy = coords[2u * idx_a + 1u] - coords[2u * idx_b + 1u];
+    return (int)(sqrt(dx * dx + dy * dy) + 0.5f); // round to the nearest integer
+}
+
+inline long calculate_total_length(global const float* coords,
+                                   global const ushort* tour,
+                                   uint N) {
+    long total = 0;
+    for (uint idx = 0; idx < N; ++idx) {
+        uint u = (uint)tour[idx];
+        uint v = (uint)tour[(idx + 1u < N) ? (idx + 1u) : 0u];
+        total += (long)dist_euc2d(coords, u, v);
+    }
+    return total;
+}
+
+inline void reverse_segment(global ushort* tour, uint i, uint j) {
+    while (i < j) {
+        ushort tmp = tour[i];
+        tour[i] = tour[j];
+        tour[j] = tmp;
+        ++i;
+        --j;
+    }
+}
+
+__kernel void TSP_basic(global const float* coords,   // 2 * N: [x0, y0, x1, y1, ...]
+                        global ushort* cur_tours,    // K * N
+                        global ushort* best_tours,   // K * N
+                        global long* cur_lens,       // K
+                        global long* best_lens,      // K
+                        global const uint* K_buf,    // scalar buffer
+                        global const uint* N_buf,    // scalar buffer
+                        global uint* rng_states,     // K
+                        global const float* temp_buf, // scalar buffer
+                        global const uint* steps_buf // scalar buffer
+) {
+    uint gid = (uint)get_global_id(0);
+    uint K = K_buf[0];
+    uint N = N_buf[0];
+    float temp = temp_buf[0];
+    uint steps = steps_buf[0];
+    if (gid >= K || N < 4u) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    global ushort* cur_tour = cur_tours + (ulong)gid * (ulong)N;
+    global ushort* best_tour = best_tours + (ulong)gid * (ulong)N;
+
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint idx = 0; idx < N; ++idx) {
+            best_tour[idx] = cur_tour[idx];
+        }
+    }
+
+    for (uint s = 0; s < steps; ++s) {
+        uint i = (uint)rand_int_range(&state, 0, (int)(N - 2u));
+        uint max_len = (N - 1u) - i;
+        if (max_len > N - 2u) {
+            max_len = N - 2u;
+        }
+        uint seg_len = (uint)rand_int_range(&state, 1, (int)max_len);
+        uint j = i + seg_len;
+
+        uint prev_i = (i == 0u) ? (N - 1u) : (i - 1u);
+        uint next_j = (j + 1u < N) ? (j + 1u) : 0u;
+
+        uint A = (uint)cur_tour[prev_i];
+        uint B = (uint)cur_tour[i];
+        uint C = (uint)cur_tour[j];
+        uint D = (uint)cur_tour[next_j];
+
+        int old_edges = dist_euc2d(coords, A, B) + dist_euc2d(coords, C, D);
+        int new_edges = dist_euc2d(coords, A, C) + dist_euc2d(coords, B, D);
+        int delta = new_edges - old_edges;
+
+        bool accept = false;
+        if (delta <= 0) {
+            accept = true;
+        } else if (temp > 1e-9f) {
+            float prob = exp(-(float)delta / temp);
+            float r = rand_uniform01(&state);
+            if (r < prob) {
+                accept = true;
+            }
+        }
+
+        if (accept) {
+            reverse_segment(cur_tour, i, j);
+            cur_len += (long)delta;
+
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint idx = 0; idx < N; ++idx) {
+                    best_tour[idx] = cur_tour[idx];
+                }
+            }
+        }
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}
+
+__kernel void TSP_reheating_random_g(global const float* coords,
+                                    global ushort* cur_tours,
+                                    global ushort* best_tours,
+                                    global long* cur_lens,
+                                    global long* best_lens,
+                                    global const uint* K_buf,
+                                    global const uint* N_buf,
+                                    global uint* rng_states,
+                                    global const float* temperature_by_chain,
+                                    global const uint* steps_buf,
+                                    global const float* T_min_buf) {
+    uint gid = (uint)get_global_id(0);
+    uint K = K_buf[0];
+    if (gid >= K) {
+        return;
+    }
+
+    uint N = N_buf[0];
+    float temp = temperature_by_chain[gid];
+    float T_min = T_min_buf[0];
+    uint steps = steps_buf[0];
+    if (N < 4u || temp < T_min) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    global ushort* cur_tour = cur_tours + (ulong)gid * (ulong)N;
+    global ushort* best_tour = best_tours + (ulong)gid * (ulong)N;
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint idx = 0; idx < N; ++idx) {
+            best_tour[idx] = cur_tour[idx];
+        }
+    }
+
+    for (uint s = 0; s < steps; ++s) {
+        uint i = (uint)rand_int_range(&state, 0, (int)(N - 2u));
+        uint max_len = (N - 1u) - i;
+        if (max_len > N - 2u) {
+            max_len = N - 2u;
+        }
+        uint seg_len = (uint)rand_int_range(&state, 1, (int)max_len);
+        uint j = i + seg_len;
+
+        uint prev_i = (i == 0u) ? (N - 1u) : (i - 1u);
+        uint next_j = (j + 1u < N) ? (j + 1u) : 0u;
+        uint A = (uint)cur_tour[prev_i];
+        uint B = (uint)cur_tour[i];
+        uint C = (uint)cur_tour[j];
+        uint D = (uint)cur_tour[next_j];
+
+        int old_edges = dist_euc2d(coords, A, B) + dist_euc2d(coords, C, D);
+        int new_edges = dist_euc2d(coords, A, C) + dist_euc2d(coords, B, D);
+        int delta = new_edges - old_edges;
+
+        bool accept = false;
+        if (delta <= 0) {
+            accept = true;
+        } else if (temp > 1e-9f) {
+            float probability = exp(-(float)delta / temp);
+            accept = rand_uniform01(&state) < probability;
+        }
+
+        if (accept) {
+            reverse_segment(cur_tour, i, j);
+            cur_len += (long)delta;
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint idx = 0; idx < N; ++idx) {
+                    best_tour[idx] = cur_tour[idx];
+                }
+            }
+        }
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}
+
+__kernel void TSP_basket(global const float* coords,
+                         global ushort* cur_tours,
+                         global ushort* best_tours,
+                         global long* cur_lens,
+                         global long* best_lens,
+                         global uint* rng_states,
+                         global float* basket_weights,
+                         uint K,
+                         uint N,
+                         uint B,
+                         float temp,
+                         uint steps,
+                         float decay,
+                         float improvement_bonus,
+                         float minimum_weight) {
+    uint gid = (uint)get_global_id(0);
+    if (gid >= K || N < 4u || B == 0u) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    global ushort* cur_tour = cur_tours + (ulong)gid * (ulong)N;
+    global ushort* best_tour = best_tours + (ulong)gid * (ulong)N;
+    global float* weights = basket_weights + (ulong)gid * (ulong)B;
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint idx = 0; idx < N; ++idx) {
+            best_tour[idx] = cur_tour[idx];
+        }
+    }
+
+    uint max_segment = N - 2u;
+    for (uint step = 0; step < steps; ++step) {
+        float weight_total = 0.0f;
+        for (uint basket = 0; basket < B; ++basket) {
+            weight_total += weights[basket];
+        }
+
+        uint chosen_basket;
+        if (weight_total > 0.0f) {
+            float target = rand_uniform01(&state) * weight_total;
+            float cumulative = 0.0f;
+            chosen_basket = B - 1u;
+            for (uint basket = 0; basket < B; ++basket) {
+                cumulative += weights[basket];
+                if (target < cumulative) {
+                    chosen_basket = basket;
+                    break;
+                }
+            }
+        } else {
+            chosen_basket = (uint)rand_int_range(&state, 0, (int)(B - 1u));
+        }
+
+        uint seg_min = 1u + (chosen_basket * max_segment) / B;
+        uint seg_max = 1u + ((chosen_basket + 1u) * max_segment) / B - 1u;
+        uint seg_len = (uint)rand_int_range(&state, (int)seg_min, (int)seg_max);
+        uint i = (uint)rand_int_range(&state, 0, (int)(N - 1u - seg_len));
+        uint j = i + seg_len;
+        uint prev_i = (i == 0u) ? (N - 1u) : (i - 1u);
+        uint next_j = (j + 1u < N) ? (j + 1u) : 0u;
+
+        uint A = (uint)cur_tour[prev_i];
+        uint city_b = (uint)cur_tour[i];
+        uint city_c = (uint)cur_tour[j];
+        uint D = (uint)cur_tour[next_j];
+        int old_edges = dist_euc2d(coords, A, city_b) + dist_euc2d(coords, city_c, D);
+        int new_edges = dist_euc2d(coords, A, city_c) + dist_euc2d(coords, city_b, D);
+        int delta = new_edges - old_edges;
+
+        bool accept = false;
+        if (delta <= 0) {
+            accept = true;
+        } else if (temp > 1e-9f) {
+            float probability = exp(-(float)delta / temp);
+            accept = rand_uniform01(&state) < probability;
+        }
+
+        if (accept) {
+            reverse_segment(cur_tour, i, j);
+            cur_len += (long)delta;
+            if (delta < 0) {
+                weights[chosen_basket] += improvement_bonus;
+            }
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint idx = 0; idx < N; ++idx) {
+                    best_tour[idx] = cur_tour[idx];
+                }
+            }
+        }
+    }
+
+    for (uint basket = 0; basket < B; ++basket) {
+        float decayed = weights[basket] * decay;
+        weights[basket] = fmax(decayed, minimum_weight);
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}
+
+inline int knn_pair_greater(int distance_a, uint city_a,
+                            int distance_b, uint city_b) {
+    return distance_a > distance_b ||
+           (distance_a == distance_b && city_a > city_b);
+}
+
+inline int knn_pair_less(int distance_a, uint city_a,
+                         int distance_b, uint city_b) {
+    return distance_a < distance_b ||
+           (distance_a == distance_b && city_a < city_b);
+}
+
+__kernel void build_knn(global const float* coords,
+                        global const uint* N_buf,
+                        global const uint* M_buf,
+                        global ushort* knn,
+                        global int* knn_distances) {
+    uint city = (uint)get_global_id(0);
+    uint N = N_buf[0];
+    uint M = M_buf[0];
+    if (city >= N || M == 0u || M >= N) {
+        return;
+    }
+
+    ulong row_offset = (ulong)city * (ulong)M;
+    uint heap_size = 0u;
+    for (uint other = 0u; other < N; ++other) {
+        if (other == city) {
+            continue;
+        }
+
+        int candidate_distance = dist_euc2d(coords, city, other);
+        ulong candidate_index = row_offset + (ulong)heap_size;
+        if (heap_size < M) {
+            knn[candidate_index] = (ushort)other;
+            knn_distances[candidate_index] = candidate_distance;
+            uint child = heap_size;
+            ++heap_size;
+            while (child > 0u) {
+                uint parent = (child - 1u) / 2u;
+                ulong child_index = row_offset + (ulong)child;
+                ulong parent_index = row_offset + (ulong)parent;
+                uint child_city = (uint)knn[child_index];
+                uint parent_city = (uint)knn[parent_index];
+                if (!knn_pair_greater(
+                        knn_distances[child_index], child_city,
+                        knn_distances[parent_index], parent_city)) {
+                    break;
+                }
+                ushort city_tmp = knn[child_index];
+                knn[child_index] = knn[parent_index];
+                knn[parent_index] = city_tmp;
+                int distance_tmp = knn_distances[child_index];
+                knn_distances[child_index] = knn_distances[parent_index];
+                knn_distances[parent_index] = distance_tmp;
+                child = parent;
+            }
+        } else {
+            ulong root_index = row_offset;
+            uint root_city = (uint)knn[root_index];
+            if (!knn_pair_less(
+                    candidate_distance, other,
+                    knn_distances[root_index], root_city)) {
+                continue;
+            }
+
+            knn[root_index] = (ushort)other;
+            knn_distances[root_index] = candidate_distance;
+            uint parent = 0u;
+            while (true) {
+                uint left = 2u * parent + 1u;
+                if (left >= M) {
+                    break;
+                }
+                uint right = left + 1u;
+                uint farther_child = left;
+                ulong left_index = row_offset + (ulong)left;
+                if (right < M) {
+                    ulong right_index = row_offset + (ulong)right;
+                    if (knn_pair_greater(
+                            knn_distances[right_index],
+                            (uint)knn[right_index],
+                            knn_distances[left_index],
+                            (uint)knn[left_index])) {
+                        farther_child = right;
+                    }
+                }
+
+                ulong parent_index = row_offset + (ulong)parent;
+                ulong child_index = row_offset + (ulong)farther_child;
+                if (!knn_pair_greater(
+                        knn_distances[child_index], (uint)knn[child_index],
+                        knn_distances[parent_index], (uint)knn[parent_index])) {
+                    break;
+                }
+                ushort city_tmp = knn[child_index];
+                knn[child_index] = knn[parent_index];
+                knn[parent_index] = city_tmp;
+                int distance_tmp = knn_distances[child_index];
+                knn_distances[child_index] = knn_distances[parent_index];
+                knn_distances[parent_index] = distance_tmp;
+                parent = farther_child;
+            }
+        }
+    }
+}
+
+__kernel void initialize_knn_positions(global const ushort* cur_tours,
+                                       global ushort* positions,
+                                       global const uint* K_buf,
+                                       global const uint* N_buf) {
+    ulong gid = (ulong)get_global_id(0);
+    uint K = K_buf[0];
+    uint N = N_buf[0];
+    ulong total = (ulong)K * (ulong)N;
+    if (gid >= total || N == 0u) {
+        return;
+    }
+
+    uint chain = (uint)(gid / (ulong)N);
+    uint index = (uint)(gid % (ulong)N);
+    ulong chain_offset = (ulong)chain * (ulong)N;
+    uint city = (uint)cur_tours[gid];
+    positions[chain_offset + (ulong)city] = (ushort)index;
+}
+
+inline void reverse_knn_segment(global ushort* tour,
+                                global ushort* positions,
+                                uint N,
+                                uint chain,
+                                uint i,
+                                uint j) {
+    uint left = i;
+    uint right = j;
+    while (left < right) {
+        ushort city_tmp = tour[left];
+        tour[left] = tour[right];
+        tour[right] = city_tmp;
+        ++left;
+        --right;
+    }
+
+    ulong chain_offset = (ulong)chain * (ulong)N;
+    for (uint index = i; index <= j; ++index) {
+        uint city = (uint)tour[index];
+        positions[chain_offset + (ulong)city] = (ushort)index;
+    }
+}
+
+__kernel void TSP_knn(global const float* coords,
+                      global ushort* cur_tours,
+                      global ushort* best_tours,
+                      global long* cur_lens,
+                      global long* best_lens,
+                      global const uint* K_buf,
+                      global const uint* N_buf,
+                      global uint* rng_states,
+                      global const float* temp_buf,
+                      global const uint* steps_buf,
+                      global const ushort* knn,
+                      global ushort* positions,
+                      global const uint* M_buf,
+                      global const float* knn_probability_buf) {
+    uint gid = (uint)get_global_id(0);
+    uint K = K_buf[0];
+    uint N = N_buf[0];
+    uint M = M_buf[0];
+    float temp = temp_buf[0];
+    uint steps = steps_buf[0];
+    float knn_probability = knn_probability_buf[0];
+    if (gid >= K || N < 4u || M == 0u || M >= N) {
+        return;
+    }
+
+    uint state = rng_states[gid];
+    if (state == 0u) {
+        state = 0x9e3779b9u ^ (gid + 1u);
+    }
+
+    ulong chain_offset = (ulong)gid * (ulong)N;
+    global ushort* cur_tour = cur_tours + chain_offset;
+    global ushort* best_tour = best_tours + chain_offset;
+    global ushort* chain_positions = positions + chain_offset;
+    long cur_len = cur_lens[gid];
+    long best_len = best_lens[gid];
+    if (cur_len < 0) {
+        cur_len = calculate_total_length(coords, cur_tour, N);
+        best_len = cur_len;
+        for (uint index = 0u; index < N; ++index) {
+            best_tour[index] = cur_tour[index];
+        }
+    }
+
+    for (uint step = 0u; step < steps; ++step) {
+        uint i;
+        uint j;
+        bool selected_knn_move = false;
+        if (rand_uniform01(&state) < knn_probability) {
+            uint idx_a = (uint)rand_int_range(&state, 0, (int)(N - 1u));
+            uint city_a = (uint)cur_tour[idx_a];
+            uint slot = (uint)rand_int_range(&state, 0, (int)(M - 1u));
+            ulong neighbor_index = (ulong)city_a * (ulong)M + (ulong)slot;
+            uint city_c = (uint)knn[neighbor_index];
+            uint idx_c = (uint)chain_positions[city_c];
+            uint position_gap = idx_a > idx_c ? idx_a - idx_c : idx_c - idx_a;
+            if (position_gap > 1u && position_gap < N - 1u) {
+                uint low = idx_a < idx_c ? idx_a : idx_c;
+                uint high = idx_a < idx_c ? idx_c : idx_a;
+                i = low + 1u;
+                j = high;
+                selected_knn_move = true;
+            }
+        }
+
+        if (!selected_knn_move) {
+            i = (uint)rand_int_range(&state, 0, (int)(N - 2u));
+            uint max_segment = N - 1u - i;
+            if (max_segment > N - 3u) {
+                max_segment = N - 3u;
+            }
+            uint seg_len = (uint)rand_int_range(&state, 1, (int)max_segment);
+            j = i + seg_len;
+        }
+
+        uint prev_i = i == 0u ? N - 1u : i - 1u;
+        uint next_j = j + 1u < N ? j + 1u : 0u;
+        uint city_a = (uint)cur_tour[prev_i];
+        uint city_b = (uint)cur_tour[i];
+        uint city_c = (uint)cur_tour[j];
+        uint city_d = (uint)cur_tour[next_j];
+        int old_edges = dist_euc2d(coords, city_a, city_b) +
+                        dist_euc2d(coords, city_c, city_d);
+        int new_edges = dist_euc2d(coords, city_a, city_c) +
+                        dist_euc2d(coords, city_b, city_d);
+        int delta = new_edges - old_edges;
+
+        bool accept = delta <= 0;
+        if (!accept && temp > 1e-9f) {
+            accept = rand_uniform01(&state) < exp(-(float)delta / temp);
+        }
+        if (accept) {
+            reverse_knn_segment(cur_tour, positions, N, gid, i, j);
+            cur_len += (long)delta;
+            if (cur_len < best_len) {
+                best_len = cur_len;
+                for (uint index = 0u; index < N; ++index) {
+                    best_tour[index] = cur_tour[index];
+                }
+            }
+        }
+    }
+
+    cur_lens[gid] = cur_len;
+    best_lens[gid] = best_len;
+    rng_states[gid] = state;
+}
+
+```
+
 <div class="page"/>
 
 # Description of the final method

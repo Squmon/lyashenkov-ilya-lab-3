@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pyopencl as cl
 
-from main import (
+from solvers import (
     TSP_solver_knn,
     TSP_solver_reheating,
     TSP_solver_reheating_random_g,

@@ -52,7 +52,7 @@ RANDOM_REHEAT_LOG_DTYPE = np.dtype(
 
 
 def load_tsp_instance(tsp_path: str) -> tuple[np.ndarray, np.ndarray]:
-    """Читает идентификаторы городов и координаты из файла TSPLIB / Waterloo."""
+    """Read city identifiers and coordinates from a TSPLIB / Waterloo file."""
     coords = []
     city_ids = []
     in_coords = False
@@ -77,31 +77,31 @@ def load_tsp_instance(tsp_path: str) -> tuple[np.ndarray, np.ndarray]:
                     coords.append((x, y))
 
     if not coords:
-        raise ValueError(f"Не удалось прочитать координаты из {tsp_path}")
+        raise ValueError(f"Could not read coordinates from {tsp_path}")
     if len(set(city_ids)) != len(city_ids):
-        raise ValueError(f"Идентификаторы городов должны быть уникальны: {tsp_path}")
+        raise ValueError(f"City identifiers must be unique: {tsp_path}")
 
     coords_flat = np.asarray(coords, dtype=np.float32).reshape(-1)
     if not np.isfinite(coords_flat).all():
-        raise ValueError(f"Координаты должны быть конечными числами: {tsp_path}")
+        raise ValueError(f"Coordinates must be finite numbers: {tsp_path}")
     return coords_flat, np.asarray(city_ids, dtype=np.int64)
 
 
 def load_tsp_coords(tsp_path: str) -> np.ndarray:
-    """Читает координаты (x, y) из файла формата TSPLIB / Waterloo (.tsp) -> float32[2*N]."""
+    """Read (x, y) coordinates from a TSPLIB / Waterloo .tsp file -> float32[2*N]."""
     return load_tsp_instance(tsp_path)[0]
 
 
 class _SpatialGrid:
     def __init__(self, coords_flat: np.ndarray) -> None:
         if len(coords_flat) % 2:
-            raise ValueError("Координаты должны содержать пары x, y")
+            raise ValueError("Coordinates must contain x, y pairs")
 
         self.xs = coords_flat[0::2]
         self.ys = coords_flat[1::2]
         self.n = len(self.xs)
         if self.n == 0 or not np.isfinite(coords_flat).all():
-            raise ValueError("Координаты должны быть непустыми и конечными")
+            raise ValueError("Coordinates must be nonempty and finite")
 
         self.min_x = float(np.min(self.xs))
         self.max_x = float(np.max(self.xs))
@@ -225,7 +225,7 @@ class _SpatialGrid:
                     return best_city
 
         if best_city < 0:
-            raise RuntimeError("Не найден непосещенный город в пространственной сетке")
+            raise RuntimeError("No unvisited city was found in the spatial grid")
         return best_city
 
     def tour(self, start_city: int = 0) -> np.ndarray:
@@ -248,7 +248,7 @@ class _SpatialGrid:
 
 
 def nearest_neighbor_tour(coords_flat: np.ndarray, start_city: int = 0) -> np.ndarray:
-    """Строит точный жадный маршрут ближайшего соседа через пространственную сетку."""
+    """Build an exact greedy nearest-neighbor tour using the spatial grid."""
     return _SpatialGrid(coords_flat).tour(start_city)
 
 
@@ -263,10 +263,10 @@ def _read_nn_cache(cache_path: Path, source_hash: str, n: int) -> dict[int, np.n
             starts = np.asarray(cache["starts"], dtype=np.int64)
             tours = np.asarray(cache["tours"], dtype=np.uint16)
     except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile) as exc:
-        raise RuntimeError(f"Не удалось прочитать кэш NN {cache_path}") from exc
+        raise RuntimeError(f"Could not read the NN cache {cache_path}") from exc
 
     if tours.ndim != 2 or tours.shape[1] != n or len(starts) != len(tours):
-        raise RuntimeError(f"Некорректная структура кэша NN {cache_path}")
+        raise RuntimeError(f"Invalid NN cache structure: {cache_path}")
 
     expected = np.arange(n, dtype=np.uint16)
     cached = {}
@@ -279,7 +279,7 @@ def _read_nn_cache(cache_path: Path, source_hash: str, n: int) -> dict[int, np.n
             or int(tour[0]) != start
             or not np.array_equal(np.sort(tour), expected)
         ):
-            raise RuntimeError(f"Некорректный маршрут в кэше NN {cache_path}")
+            raise RuntimeError(f"Invalid route in the NN cache: {cache_path}")
         cached[start] = tour.copy()
     return cached
 
@@ -312,7 +312,7 @@ def _write_nn_cache(cache_path: Path, source_hash: str, tours_by_start: dict[int
 
 
 def random_tour(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Строит случайный допустимый маршрут (перестановку городов 0..n-1)."""
+    """Build a random valid route, i.e. a permutation of cities 0..n-1."""
     return rng.permutation(np.arange(n, dtype=np.uint16))
 
 
@@ -391,7 +391,7 @@ class _ReheatTemperatureSchedule:
         if not math.isfinite(next_temperature) or next_temperature > float(
             np.finfo(np.float32).max
         ):
-            raise ValueError("Следующая температура не помещается в float32 для OpenCL")
+            raise ValueError("The next temperature does not fit into an OpenCL float32")
 
         details: dict[str, object] = {
             "relative_improvement": relative_improvement,
@@ -446,7 +446,7 @@ class _PerChainReheatTemperatureSchedule:
         temperatures = np.asarray(temperatures, dtype=np.float64)
         active_mask = np.asarray(active_mask, dtype=bool)
         if not active_mask.any():
-            raise ValueError("Для обновления температуры нужна хотя бы одна активная цепочка")
+            raise ValueError("At least one active chain is required to update temperature")
 
         membership_changed = (
             self.previous_active_mask is not None
@@ -511,7 +511,7 @@ class _PerChainReheatTemperatureSchedule:
                 next_temperatures[active_mask] > float(np.finfo(np.float32).max)
             )
         ):
-            raise ValueError("Следующая температура не помещается в float32 для OpenCL")
+            raise ValueError("The next temperature does not fit into an OpenCL float32")
 
         self.previous_cur_mean = cur_mean
         self.previous_active_mask = active_mask.copy()
@@ -545,13 +545,13 @@ class AbstractTSPSolver(ABC):
     ) -> None:
         platforms = cl.get_platforms()
         if not platforms:
-            raise RuntimeError("Не найдено ни одной платформы OpenCL")
+            raise RuntimeError("No OpenCL platform was found")
 
         devices = []
         for platform_info in platforms:
             devices.extend(platform_info.get_devices())
         if not devices:
-            raise RuntimeError("Не найдено ни одного устройства OpenCL")
+            raise RuntimeError("No OpenCL device was found")
 
         self.device = devices[min(device_index, len(devices) - 1)]
         self.ctx = cl.Context([self.device])
@@ -625,7 +625,7 @@ class AbstractTSPSolver(ABC):
             for k in range(K):
                 tours[k] = random_tour(N, rng)
         else:
-            raise ValueError(f"Неизвестный режим инициализации: {init_mode}")
+            raise ValueError(f"Unknown initialization mode: {init_mode}")
         return tours.reshape(-1)
 
     def _additional_npz_arrays(self) -> dict[str, np.ndarray]:
@@ -653,7 +653,7 @@ class AbstractTSPSolver(ABC):
             else:
                 text_solutions = list(solution_path.rglob("*_solution.txt"))
                 if not text_solutions:
-                    raise FileNotFoundError(f"В директории нет решений: {solution_path}")
+                    raise FileNotFoundError(f"No solutions found in directory: {solution_path}")
                 solution_path = max(
                     text_solutions,
                     key=lambda candidate: candidate.stat().st_mtime_ns,
@@ -661,7 +661,7 @@ class AbstractTSPSolver(ABC):
         if solution_path.suffix.lower() == ".npz":
             with np.load(solution_path, allow_pickle=False) as archive:
                 if "solution" not in archive:
-                    raise ValueError(f"В архиве нет массива solution: {solution_path}")
+                    raise ValueError(f"The archive contains no solution array: {solution_path}")
                 return np.asarray(archive["solution"], dtype=np.int64).reshape(-1)
         return np.loadtxt(solution_path, dtype=np.int64, comments="#", ndmin=1).reshape(-1)
 
@@ -719,26 +719,26 @@ class AbstractTSPSolver(ABC):
         **solver_parameters,
     ):
         if not isinstance(console_logging, bool):
-            raise TypeError("console_logging должен иметь тип bool")
+            raise TypeError("console_logging must be a bool")
         coords_flat, city_ids = load_tsp_instance(tsp_path)
         N = len(city_ids)
         if N < 4:
-            raise ValueError("Для 2-opt требуется не менее четырех городов")
+            raise ValueError("At least four cities are required for 2-opt")
         if N > np.iinfo(np.uint16).max + 1:
-            raise ValueError("OpenCL uint16-маршрут поддерживает не более 65536 городов")
+            raise ValueError("An OpenCL uint16 route supports at most 65536 cities")
         if K < 1 or steps_per_temp < 1:
-            raise ValueError("K и steps_per_temp должны быть положительными")
+            raise ValueError("K and steps_per_temp must be positive")
         if not math.isfinite(opt_length) or opt_length <= 0:
-            raise ValueError("opt_length должен быть положительным конечным числом")
+            raise ValueError("opt_length must be a positive finite number")
         if not all(math.isfinite(value) for value in (T0, T_min, r)):
-            raise ValueError("Параметры температуры должны быть конечными числами")
+            raise ValueError("Temperature parameters must be finite numbers")
         if T0 < T_min or T_min <= 0 or not 0 < r < 1:
-            raise ValueError("Требуются T0 >= T_min > 0 и 0 < r < 1")
+            raise ValueError("Require T0 >= T_min > 0 and 0 < r < 1")
         if local_size is not None and (
             local_size < 1 or local_size > self.device.max_work_group_size
         ):
             raise ValueError(
-                f"local_size должен быть от 1 до {self.device.max_work_group_size}"
+                f"local_size must be between 1 and {self.device.max_work_group_size}"
             )
 
         config: dict[str, object] = {
@@ -773,7 +773,7 @@ class AbstractTSPSolver(ABC):
         if best_tour.size != N or not np.array_equal(
             np.sort(best_tour), np.arange(N, dtype=np.int64)
         ):
-            raise RuntimeError("Солвер вернул маршрут, который не является перестановкой городов")
+            raise RuntimeError("The solver returned a route that is not a permutation of cities")
         actual_gap = (best_length - opt_length) / opt_length * 100.0
         if any(len(row) > len(REHEAT_LOG_DTYPE.names) for row in history):
             log_dtype = RANDOM_REHEAT_LOG_DTYPE
@@ -783,10 +783,10 @@ class AbstractTSPSolver(ABC):
             log_dtype = LOG_DTYPE
         log_array = np.empty(len(history), dtype=log_dtype)
         if not len(history):
-            raise RuntimeError("Солвер завершился без температурных записей")
+            raise RuntimeError("The solver finished without temperature records")
         for index, row in enumerate(history):
             if len(row) not in (4, len(log_dtype.names)):
-                raise RuntimeError(f"Некорректная запись лога солвера: {row!r}")
+                raise RuntimeError(f"Invalid solver log record: {row!r}")
             if log_dtype in (REHEAT_LOG_DTYPE, RANDOM_REHEAT_LOG_DTYPE):
                 default_reheat_row = (
                     float(row[0]),
@@ -1068,7 +1068,7 @@ class TSP_solver_basic(AbstractTSPSolver):
 
     def _create_temperature_schedule(self, config, solver_parameters):
         if solver_parameters:
-            raise TypeError(f"Неизвестные параметры TSP_solver_basic: {sorted(solver_parameters)}")
+            raise TypeError(f"Unknown TSP_solver_basic parameters: {sorted(solver_parameters)}")
         return None
 
     def _advance_temperature(
@@ -1329,7 +1329,7 @@ class TSP_solver_reheating(TSP_solver_basic):
         unknown = set(solver_parameters) - allowed_parameters
         if unknown:
             raise TypeError(
-                f"Неизвестные параметры TSP_solver_reheating: {sorted(unknown)}"
+                f"Unknown TSP_solver_reheating parameters: {sorted(unknown)}"
             )
 
         epsilon = float(solver_parameters["epsilon"])
@@ -1337,13 +1337,13 @@ class TSP_solver_reheating(TSP_solver_basic):
         q_grow = int(solver_parameters["Q_grow"])
         max_reheats = int(solver_parameters["max_reheats"])
         if solver_parameters["Q_stuck"] != q_stuck or q_stuck < 1:
-            raise ValueError("Q_stuck должен быть положительным целым числом")
+            raise ValueError("Q_stuck must be a positive integer")
         if solver_parameters["Q_grow"] != q_grow or q_grow < 1:
-            raise ValueError("Q_grow должен быть положительным целым числом")
+            raise ValueError("Q_grow must be a positive integer")
         if solver_parameters["max_reheats"] != max_reheats or max_reheats < 0:
-            raise ValueError("max_reheats должен быть неотрицательным целым числом")
+            raise ValueError("max_reheats must be a non-negative integer")
         if not math.isfinite(epsilon) or epsilon < 0:
-            raise ValueError("epsilon должен быть неотрицательным конечным числом")
+            raise ValueError("epsilon must be a non-negative finite number")
 
         requested_g = solver_parameters["g"]
         g_is_automatic = requested_g is None
@@ -1360,7 +1360,7 @@ class TSP_solver_reheating(TSP_solver_basic):
             or g <= 1
             or g > float(np.finfo(np.float32).max)
         ):
-            raise ValueError("g должен быть конечным множителем больше 1, помещающимся в float32")
+            raise ValueError("g must be a finite multiplier greater than 1 that fits in float32")
 
         log_cycle_factor = q_stuck * math.log(config["r"]) + q_grow * math.log(g)
         if log_cycle_factor > math.log(np.finfo(np.float64).max):
@@ -1428,13 +1428,13 @@ class TSP_solver_knn(TSP_solver_reheating):
         try:
             m = int(requested_m)
         except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError("M должен быть положительным целым числом") from error
+            raise ValueError("M must be a positive integer") from error
         if isinstance(requested_m, (bool, np.bool_)) or requested_m != m or m < 1:
-            raise ValueError("M должен быть положительным целым числом")
+            raise ValueError("M must be a positive integer")
 
         knn_probability = float(solver_parameters["knn_probability"])
         if not math.isfinite(knn_probability) or not 0.0 <= knn_probability <= 1.0:
-            raise ValueError("knn_probability должен находиться в диапазоне [0, 1]")
+            raise ValueError("knn_probability must be in the range [0, 1]")
 
         reheating_parameters = {
             key: value
@@ -1456,9 +1456,9 @@ class TSP_solver_knn(TSP_solver_reheating):
 
     def _solve(self, tsp_path, coords_flat, n_cities, config, solver_parameters):
         if n_cities < 4:
-            raise ValueError("TSP_solver_knn требует не менее четырёх городов")
+            raise ValueError("TSP_solver_knn requires at least four cities")
         if n_cities > np.iinfo(np.uint16).max + 1:
-            raise ValueError("TSP_solver_knn поддерживает не более 65536 городов")
+            raise ValueError("TSP_solver_knn supports at most 65536 cities")
         solver_parameters["effective_M"] = min(
             int(solver_parameters["M"]),
             n_cities - 1,
@@ -1553,10 +1553,10 @@ class TSP_solver_reheating_random_g(TSP_solver_reheating):
     def _create_temperature_schedule(self, config, solver_parameters):
         range_multiplier = float(solver_parameters["g_range_multiplier"])
         if not math.isfinite(range_multiplier) or range_multiplier <= 1:
-            raise ValueError("g_range_multiplier должен быть конечным числом больше 1")
+            raise ValueError("g_range_multiplier must be a finite number greater than 1")
         float32_max = float(np.finfo(np.float32).max)
         if config["T0"] > float32_max or config["T_min"] > float32_max:
-            raise ValueError("T0 и T_min должны помещаться в float32 для OpenCL")
+            raise ValueError("T0 and T_min must fit in float32 for OpenCL")
 
         base_parameters = {
             key: value
@@ -1572,7 +1572,7 @@ class TSP_solver_reheating_random_g(TSP_solver_reheating):
         g_min = float(solver_parameters["g"])
         g_max = g_min * range_multiplier
         if not math.isfinite(g_max) or g_max > float32_max:
-            raise ValueError("Верхняя граница g не помещается в float32 для OpenCL")
+            raise ValueError("The upper g bound does not fit in float32 for OpenCL")
 
         q_stuck = int(solver_parameters["Q_stuck"])
         q_grow = int(solver_parameters["Q_grow"])
@@ -1693,7 +1693,7 @@ class TSP_solver_basket(AbstractTSPSolver):
         }
         unknown = set(solver_parameters) - allowed_parameters
         if unknown:
-            raise TypeError(f"Неизвестные параметры TSP_solver_basket: {sorted(unknown)}")
+            raise TypeError(f"Unknown TSP_solver_basket parameters: {sorted(unknown)}")
 
         K = config["K"]
         N = n_cities
@@ -1703,22 +1703,22 @@ class TSP_solver_basket(AbstractTSPSolver):
         decay = float(solver_parameters["decay"])
         minimum_weight = float(solver_parameters["minimum_weight"])
         if basket_count != solver_parameters["B"]:
-            raise ValueError("B должен быть целым числом")
+            raise ValueError("B must be an integer")
         if not 1 <= basket_count <= N - 2:
-            raise ValueError(f"B должно быть от 1 до N-2 ({N - 2})")
+            raise ValueError(f"B must be between 1 and N-2 ({N - 2})")
         if not math.isfinite(initial_weight) or initial_weight <= 0:
-            raise ValueError("initial_weight должен быть положительным конечным числом")
+            raise ValueError("initial_weight must be a positive finite number")
         if not math.isfinite(improvement_bonus) or improvement_bonus < 0:
-            raise ValueError("improvement_bonus должен быть неотрицательным конечным числом")
+            raise ValueError("improvement_bonus must be a non-negative finite number")
         if not math.isfinite(decay) or not 0 < decay <= 1:
-            raise ValueError("decay должен быть в диапазоне (0, 1]")
+            raise ValueError("decay must be in the range (0, 1]")
         if not math.isfinite(minimum_weight) or minimum_weight < 0:
-            raise ValueError("minimum_weight должен быть неотрицательным конечным числом")
+            raise ValueError("minimum_weight must be a non-negative finite number")
         if minimum_weight > initial_weight:
-            raise ValueError("minimum_weight не должен превышать initial_weight")
+            raise ValueError("minimum_weight must not exceed initial_weight")
         float32_max = np.finfo(np.float32).max
         if max(initial_weight, improvement_bonus, minimum_weight) > float32_max:
-            raise ValueError("Весовые параметры должны помещаться в float32")
+            raise ValueError("Weight parameters must fit in float32")
 
         init_tours_flat = self._init_tours(
             coords_flat,

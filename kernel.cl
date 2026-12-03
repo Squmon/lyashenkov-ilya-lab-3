@@ -22,7 +22,7 @@ inline float rand_uniform01(uint* state) {
 inline int dist_euc2d(global const float* coords, uint idx_a, uint idx_b) {
     float dx = coords[2u * idx_a] - coords[2u * idx_b];
     float dy = coords[2u * idx_a + 1u] - coords[2u * idx_b + 1u];
-    return (int)(sqrt(dx * dx + dy * dy) + 0.5f); // округление до ближайшего целого
+    return (int)(sqrt(dx * dx + dy * dy) + 0.5f); // round to the nearest integer
 }
 
 inline long calculate_total_length(global const float* coords,

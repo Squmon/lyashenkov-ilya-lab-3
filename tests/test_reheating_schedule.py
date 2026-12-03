@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from main import (
+from solvers import (
     TSP_solver_basic,
     TSP_solver_basket,
     TSP_solver_reheating,
