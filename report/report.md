@@ -1888,41 +1888,106 @@ def plot_tour(coords_flat, tour, output_path: str | Path) -> None:
 
 # Description of the final method
 
-The final method is `TSP_solver_knn`, implemented as a direct subclass of
-`TSP_solver_reheating`. It keeps one shared temperature for all annealing chains
-and uses the existing host-side reheating controller. Before the temperature
-loop, OpenCL builds an exact `M`-nearest-neighbor list for every city using
-rounded `EUC_2D` distances. For the best EI8246 run, `M = 32`.
+The final method combines independent simulated-annealing chains, common
+cooling and reheating control, GPU-based kNN search, and local 2-opt moves.
+Each chain evolves independently, but temperature changes are synchronized
+on the host. The start route for every chain is constructed using the nearest
+neighbor heuristic.
 
-Each GPU chain stores the current tour, the chain-best tour, current and
-chain-best lengths, and a city-position array `pos`. The position array allows
-the chain to locate a chosen neighbor in constant time. At every move:
+## Host part
 
-1. With probability `0.99`, the kernel selects a random tour position and a
-   random city from the kNN list of the city at that position.
-2. The resulting pair of tour positions defines a valid 2-opt segment.
-3. With probability `0.01`, the kernel performs an ordinary random 2-opt
-   reversal to preserve broader exploration.
-4. The kernel computes `delta` from only two removed and two added edges.
-5. The move is accepted for `delta <= 0` or by the Metropolis criterion
-   `exp(-delta / T)`.
-6. For an accepted move, the kernel reverses the segment and updates `cur_tour`,
-   `pos`, and `cur_len`. A shorter result also updates `best_tour` and
-   `best_lens`.
+The host reads the problem data and creates `K` initial tours. For the best
+EI8246 run, `K = 2000` and every chain was initialized with a nearest-neighbor
+(NN) route. NN initialization can use different starting cities, which creates
+diverse initial solutions while keeping the construction fast.
 
-There is no full distance matrix. Coordinates remain in global GPU memory, and
-the full tour length is recalculated only for initialization. Initial tours are
-cached nearest-neighbor tours with different start cities. Console and artifact
-logging continue to use the mean current length, global best length, gap,
-temperature, and reheating state.
+The host allocates the route, route-length and random-state data for all chains
+and starts the temperature from `T0 = 7.0`. The cooling factor is `r = 0.991`,
+and the minimum temperature is `T_min = 0.001`. For every temperature, the host
+launches the GPU annealing kernel and gives each chain `2300` moves.
 
-`T0 = 7.0` was selected by several preliminary runs; values around `7.0`
-produced the best trade-off in this experiment. The cooling factor was
-`r = 0.991`, and `T_min = 0.001`. Reheating was triggered after
-`Q_stuck = 100` consecutive cooling iterations with relative
-`cur_mean` improvement at most `epsilon = 0.001`. The temperature was increased
-for `Q_grow = 120` iterations, and reheating was limited to
-`max_reheats = 80`.
+After each GPU launch, the host receives only the current and best lengths of
+all chains. It calculates:
+
+- the mean current length;
+- the global chain-best length;
+- the gap with respect to the reference optimum.
+
+The host also controls reheating from the mean current length. If relative
+improvement between consecutive temperature iterations does not exceed
+`epsilon = 0.001` for `Q_stuck = 100` iterations, the run is considered
+stagnant. The temperature is then increased for `Q_grow = 120` iterations.
+The reheating factor of the best EI8246 run was
+`g = 1.0075624055135244`. After reheating, the method returns to cooling with
+`T *= r`. Reheating is stopped after `80` events.
+
+The temperature remains common for all chains. At every iteration all chains
+execute the same number of moves at the same temperature, after which the host
+updates the common schedule. No individual chain has an independent temperature
+and no routes are exchanged between chains.
+
+## Device part
+
+Before annealing, the device prepares an exact list of `M` nearest neighbors
+for every city. For the best EI8246 run, `M = 32`. Each city row contains the
+`32` closest other cities according to rounded Euclidean (`EUC_2D`) distance.
+This list is built once on the GPU and then reused throughout the run.
+
+The device also maintains, for every chain, a city-position array. It stores
+the current route position of each city. This makes it possible to locate the
+current position of a city in constant time instead of scanning the full route.
+
+For each chain and at each step, the GPU performs one of two 2-opt moves.
+
+### KNN-guided move
+
+With probability `0.99`, the device:
+
+1. chooses a random city position in the current route;
+2. obtains the city at that position;
+3. chooses one random city from its list of `32` nearest neighbors;
+4. finds the chosen neighbor's position in the route;
+5. defines a valid route segment whose boundaries are those two positions;
+6. reverses this segment.
+
+The kNN branch is useful because it tends to reconnect nearby cities and
+produce more relevant local route changes.
+
+### Random 2-opt move
+
+With probability `0.01`, the device chooses an ordinary random route segment
+and reverses it. This branch preserves global exploration and is also used
+when a selected kNN pair does not define a valid reversal.
+
+### Delta and acceptance
+
+A reversal replaces two tour edges with two new edges. The device computes
+the change in route length from only these four edges:
+
+`delta = (new_edge_1 + new_edge_2) - (old_edge_1 + old_edge_2)`.
+
+It does not calculate the complete route length for every move. The full length
+is recalculated only when initializing a chain.
+
+The move is accepted when `delta <= 0`. A positive `delta` is accepted with
+Metropolis probability:
+
+`P = exp(-delta / T)`.
+
+If accepted, the reversed segment is written into the current route, the
+current length is changed by `delta`, and the city-position array is updated
+for every city in the segment. If the resulting route is better than that
+chain's previous best, the current route becomes the chain's best route.
+
+Each chain has an independent random sequence, while all chains use the same
+common temperature and the same kNN table.
+
+## End of the run
+
+Cooling continues until `T` falls below `T_min`. The host then identifies the
+chain with the shortest best tour and returns that tour. The best EI8246 route
+had length `212822`, compared with the reference optimum `206171`, giving a gap
+of `3.2260%`.
 
 <div class="page"/>
 
