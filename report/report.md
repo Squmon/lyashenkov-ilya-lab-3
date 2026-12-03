@@ -2,7 +2,7 @@
 
 *main.py*
 ```python
-from solvers import *
+from main import TSP_solver_knn
 
 
 solver = TSP_solver_knn(path="kernel.cl")
@@ -15,18 +15,19 @@ best_tour, best_len, hist = solver(
     r=0.991,
     steps_per_temp=2300,
     init_mode="nn",
-    max_reheats = 40,
-    Q_stuck = 60,
-    Q_grow = 70,
-    M = 32,
-    knn_probability = 0.99,
-    epsilon = 0.00001
+    max_reheats=80,
+    Q_stuck=100,
+    Q_grow=120,
+    M=32,
+    knn_probability=0.99,
+    epsilon=0.001,
+    g=None,
 )
 print("Final best length:", best_len)
 ```
 
 
-*solvers.py*
+*main.py*
 ```python
 import hashlib
 import json
@@ -1840,7 +1841,7 @@ class TSP_solver_basket(AbstractTSPSolver):
                 buffer.release()
 ```
 
-*plottig.py*
+*plotting.py*
 ```python
 from pathlib import Path
 
@@ -1885,15 +1886,49 @@ def plot_tour(coords_flat, tour, output_path: str | Path) -> None:
 ```
 <div class="page"/>
 
-# description of the final method
+# Description of the final method
 
-T0 was chousen by hand by running 2-3 tests, in witch we can see that the optimal values is something around 7.
+The final method is `TSP_solver_knn`, implemented as a direct subclass of
+`TSP_solver_reheating`. It keeps one shared temperature for all annealing chains
+and uses the existing host-side reheating controller. Before the temperature
+loop, OpenCL builds an exact `M`-nearest-neighbor list for every city using
+rounded `EUC_2D` distances. For the best EI8246 run, `M = 32`.
+
+Each GPU chain stores the current tour, the chain-best tour, current and
+chain-best lengths, and a city-position array `pos`. The position array allows
+the chain to locate a chosen neighbor in constant time. At every move:
+
+1. With probability `0.99`, the kernel selects a random tour position and a
+   random city from the kNN list of the city at that position.
+2. The resulting pair of tour positions defines a valid 2-opt segment.
+3. With probability `0.01`, the kernel performs an ordinary random 2-opt
+   reversal to preserve broader exploration.
+4. The kernel computes `delta` from only two removed and two added edges.
+5. The move is accepted for `delta <= 0` or by the Metropolis criterion
+   `exp(-delta / T)`.
+6. For an accepted move, the kernel reverses the segment and updates `cur_tour`,
+   `pos`, and `cur_len`. A shorter result also updates `best_tour` and
+   `best_lens`.
+
+There is no full distance matrix. Coordinates remain in global GPU memory, and
+the full tour length is recalculated only for initialization. Initial tours are
+cached nearest-neighbor tours with different start cities. Console and artifact
+logging continue to use the mean current length, global best length, gap,
+temperature, and reheating state.
+
+`T0 = 7.0` was selected by several preliminary runs; values around `7.0`
+produced the best trade-off in this experiment. The cooling factor was
+`r = 0.991`, and `T_min = 0.001`. Reheating was triggered after
+`Q_stuck = 100` consecutive cooling iterations with relative
+`cur_mean` improvement at most `epsilon = 0.001`. The temperature was increased
+for `Q_grow = 120` iterations, and reheating was limited to
+`max_reheats = 80`.
 
 <div class="page"/>
 
-# Best  result
+# Best result
 ```
-olver: TSP_solver_knn
+Solver: TSP_solver_knn
 Input: ei8246.tsp
 Started: 2026-12-03T06:01:53.104832+05:00
 Runtime: 811.891 seconds
@@ -1911,7 +1946,7 @@ Optimal length: 206171
 Gap: 3.2260%
 ```
 <div class="page"/>
-shorted output (full version in directory 06-01-53_TSP_solver_knn):
+Shortened output (full version in directory `06-01-53_TSP_solver_knn`):
 
 ```
 Temperature | Mean current length | Best length | Gap (%) | Relative improvement | Stuck | Heating | Triggered | Reheats | Grow remaining | Next temperature | Cycle factor
@@ -1938,10 +1973,18 @@ Temperature | Mean current length | Best length | Gap (%) | Relative improvement
 
 <div class="page"/>
 
-# Conclution
+# Conclusion
 
-The gap in general limited by the fact of low probability to precisly change configuration. I tried different aproaches, and 2 most effective is:
-1) Add heating periods of time when T grows if we stuck in local minimum
-2) reverse paths with only (or with high probability) M (in best case M = 32) neigbors.
+The best run produced a route of length `212822`, compared with the reference
+length `206171`, giving a gap of `3.2260%`. The final method combines two ideas
+that were most effective in the experiments:
 
-But still, when total lenght is small and close to optimal, we need more filters for points to change. Probably we can find intersections and use it as more likly candidates
+1. Host-controlled reheating raises the shared temperature after the mean
+   current tour length becomes stagnant.
+2. GPU-based kNN-guided 2-opt moves reverse segments that connect to a close
+   neighbor, while random 2-opt moves retain global exploration.
+
+The remaining gap is partly explained by the low probability of finding a
+precise improving configuration close to the optimum. A promising further
+improvement is a more selective move filter, for example checking edge crossings
+or limiting candidates to combinations that can remove crossing edges.
